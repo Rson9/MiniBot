@@ -434,13 +434,20 @@ fn handleHttpClient(fd: c_int, buf: []u8) void {
 
         if (std.mem.eql(u8, path, "/api/server")) {
             var p_buf: [16]u8 = undefined;
+            var m_buf: [16]u8 = undefined;
             var u_buf: [160]u8 = undefined;
             var t_buf: [160]u8 = undefined;
-            const proto_num = std.fmt.parseInt(u8, extractFormField(body, "proto", &p_buf) orelse "0", 10) catch 0;
-            const proto = std.enums.fromInt(config.ServerProto, proto_num) orelse .xiaozhi;
-            const url = extractFormField(body, "url", &u_buf) orelse "";
+            const proto = if (extractFormField(body, "proto", &p_buf)) |ps|
+                (std.enums.fromInt(config.ServerProto, std.fmt.parseInt(u8, ps, 10) catch 0) orelse .xiaozhi)
+            else
+                config.settings.server_proto;
+            const rt_mode = if (extractFormField(body, "rt_mode", &m_buf)) |ms|
+                (std.enums.fromInt(config.RealtimeMode, std.fmt.parseInt(u8, ms, 10) catch 0) orelse .pipeline)
+            else
+                config.settings.realtime_mode;
+            const url = extractFormField(body, "url", &u_buf);
             const token = extractFormField(body, "token", &t_buf) orelse "";
-            config.saveServer(proto, url, token) catch {
+            config.saveServer(proto, rt_mode, url, token) catch {
                 sendResponse(fd, "500 Internal Server Error", "application/json", "{\"ok\":false}");
                 return;
             };
@@ -492,7 +499,7 @@ fn buildStatusJson(out: []u8) []const u8 {
 
     appendFmt(out, &pos, "{{\"wifi\":\"{s}\",\"ssid\":\"", .{@tagName(wifi.getState())});
     appendJsonEscaped(out, &pos, wifi.getCurrentSsid());
-    appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"ap\":{s},\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"server_url\":\"", .{
+    appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"ap\":{s},\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"realtime_mode\":{d},\"server_url\":\"", .{
         wifi.getIpStr(),
         if (wifi.isApActive()) "true" else "false",
         if (ble.isEnabled()) "true" else "false",
@@ -503,6 +510,7 @@ fn buildStatusJson(out: []u8) []const u8 {
         up_s,
         learn_slot,
         @intFromEnum(config.settings.server_proto),
+        @intFromEnum(config.settings.realtime_mode),
     });
     appendJsonEscaped(out, &pos, config.settings.serverUrl());
     appendFmt(out, &pos, "\",\"server_has_token\":{s},\"voice_connected\":{s},\"wake_count\":{d},\"wake_enrolling\":{d},\"wake_builtin\":{s},\"ir_slots\":[", .{

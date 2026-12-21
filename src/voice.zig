@@ -220,6 +220,10 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     defer alloc.free(opus_acc);
     const opus_tx = alloc.alloc(u8, 512) catch return;
     defer alloc.free(opus_tx);
+    // 4 秒 (64000 样本 @ 16kHz = 128KB PSRAM) 原生全双工上行预卷环形队列：
+    // 唤醒瞬间一边向云端握手打开 MOSS 全双工会话 (~1.2s)，一边无损暂存用户开口的首句语音，就绪后平滑倍速追帧，零漏字！
+    const rt_fifo = alloc.alloc(i16, 64000) catch return;
+    defer alloc.free(rt_fifo);
 
     while (true) {
         @atomicStore(bool, &g_connected, false, .release);
@@ -247,9 +251,10 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
         };
 
         const proto = config.settings.server_proto;
-        log.info("正在连接语音服务 ({s}): {s}", .{ @tagName(proto), config.settings.serverUrl() });
+        const rt_mode = config.settings.realtime_mode;
+        log.info("正在连接语音服务 ({s}/{s}): {s}", .{ @tagName(proto), @tagName(rt_mode), config.settings.serverUrl() });
 
-        runSession(proto, &url, frontend, detector, cnn_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
+        runSession(proto, rt_mode, &url, frontend, detector, cnn_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rt_fifo, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
 
         @atomicStore(bool, &g_connected, false, .release);
         pushMood(.idle);
@@ -397,6 +402,7 @@ fn runOfflineWakeMonitor(
 
 fn runSession(
     proto: config.ServerProto,
+    rt_mode: config.RealtimeMode,
     url: *const ParsedUrl,
     frontend: *dsp.AudioFrontEnd,
     detector: *kws.WakeDetector,
@@ -405,6 +411,7 @@ fn runSession(
     opus_dec: *opus.Decoder,
     opus_acc: []i16,
     opus_tx: []u8,
+    rt_fifo: []i16,
     rx_buf: []u8,
     pcm_in: []i16,
     ref_in: []i16,
@@ -479,7 +486,21 @@ fn runSession(
     }
 
     @atomicStore(bool, &g_connected, true, .release);
-    log.info("语音服务已连接 ({s})", .{@tagName(proto)});
+    log.info("语音服务已连接 ({s}/{s})", .{ @tagName(proto), @tagName(rt_mode) });
+
+    // 若已录制自定义唤醒词或内置了 MiniBot 权重，默认离线待机（不传音频省流量）；喊出唤醒词或按 BOOT 键后唤醒进入对话
+    var awake = !hasAnyWakeWord();
+    const host_slice = std.mem.sliceTo(&url.host, 0);
+    const is_openai_official = std.mem.endsWith(u8, host_slice, "openai.com");
+    var rt_audio_ready = false;
+    var rt_audio_opening = false;
+    var rt_open_wait_frames: u32 = 0;
+    var rt_fifo_head: usize = 0;
+    var rt_fifo_count: usize = 0;
+    var active_resp_id: [96]u8 = @splat(0);
+    var active_resp_id_len: usize = 0;
+    var ignored_resp_id: [96]u8 = @splat(0);
+    var ignored_resp_id_len: usize = 0;
 
     // 建连握手（同时声明设备端硬件工具：小智走 MCP，Realtime 走原生 Function Calling）
     switch (proto) {
@@ -488,8 +509,15 @@ fn runSession(
             if (!wsSendText(ws, hello)) return;
         },
         .realtime => {
-            const upd = "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"你是桌面语音宠物MiniBot。回复必须简短自然、干脆利落，每次1到2句话（40字以内）。仅当用户明确要求调亮度、调音量、切表情或控制空调电视风扇时才调用工具；日常对话或未询问设备状态时严禁调用get_device_status。\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"},\"tools\":" ++ tools.realtime_tools_json ++ ",\"tool_choice\":\"auto\"}}";
-            if (!wsSendText(ws, upd)) return;
+            // 原生全双工引擎 (如 MOSS-Live) 在离线待机期仅保持纯文本热连接，绝不长期占用云端语音会话；
+            // 唤醒瞬间再激活 audio 模态并配合 4s PSRAM 预卷队列无缝送音。
+            if (rt_mode == .realtime and !awake and !is_openai_official) {
+                if (!sendRealtimeIdleUpdate(ws)) return;
+            } else {
+                if (!sendRealtimeAudioUpdate(ws, rt_mode, is_openai_official)) return;
+                rt_audio_opening = true;
+                rt_audio_ready = is_openai_official;
+            }
         },
     }
 
@@ -508,8 +536,6 @@ fn runSession(
     var frame_rem: usize = 0;
     var msg_overflow = false;
 
-    // 若已录制自定义唤醒词或内置了 MiniBot 权重，默认离线待机（不传音频省流量）；喊出唤醒词或按 BOOT 键后唤醒进入对话
-    var awake = !hasAnyWakeWord();
     var awake_idle_frames: u32 = 0;
     var ping_frames: u32 = 0;
     var wake_in_speech = false;
@@ -538,6 +564,13 @@ fn runSession(
                     if (m.len > 0 and !wsSendText(ws, m)) return;
                 },
                 .realtime => {
+                    // 全双工引擎激活期间 EchoMe 禁止直接 response.create；先切回文本模态即可直接触发流式 TTS 回复
+                    if (rt_mode == .realtime and (rt_audio_ready or rt_audio_opening) and !is_openai_official) {
+                        if (!sendRealtimeIdleUpdate(ws)) return;
+                        rt_audio_ready = false;
+                        rt_audio_opening = false;
+                        rt_fifo_count = 0;
+                    }
                     const item_msg = std.fmt.bufPrint(
                         tx_buf,
                         "{{\"type\":\"conversation.item.create\",\"item\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{s}\"}}]}}}}",
@@ -635,12 +668,19 @@ fn runSession(
                             ),
                             .realtime => handleRealtimeJson(
                                 ws,
+                                rt_mode,
                                 tx_buf,
                                 rx_buf[0..msg_len],
                                 pcm_out,
                                 &speaking,
                                 &thinking,
                                 &rx_audio_chunks,
+                                &rt_audio_ready,
+                                &rt_audio_opening,
+                                &awake,
+                                &active_resp_id,
+                                &active_resp_id_len,
+                                ignored_resp_id[0..ignored_resp_id_len],
                             ),
                         }
                     }
@@ -663,9 +703,16 @@ fn runSession(
                 awake = true;
                 awake_idle_frames = 0;
                 thinking = false;
+                rt_fifo_head = 0;
+                rt_fifo_count = 0;
                 snd.triggerBeep();
                 pushMood(.listening);
                 log.info("按键唤醒进入对话", .{});
+                if (proto == .realtime and !rt_audio_ready and !rt_audio_opening) {
+                    if (!sendRealtimeAudioUpdate(ws, rt_mode, is_openai_official)) return;
+                    rt_audio_opening = true;
+                    rt_open_wait_frames = 0;
+                }
             }
             continue;
         }
@@ -686,12 +733,9 @@ fn runSession(
 
         // 离线唤醒词门控：存在自定义词或内置 MiniBot 权重且处于待机态时，本地匹配，不上传任何音频
         if (!awake and hasAnyWakeWord()) {
+            var woke_now = false;
             if (ptt) {
-                awake = true;
-                awake_idle_frames = 0;
-                thinking = false;
-                snd.triggerBeep();
-                pushMood(.listening);
+                woke_now = true;
                 log.info("按键唤醒进入对话", .{});
             } else if (config.wakeTemplateCount() > 0) {
                 if (fe.speech) {
@@ -708,11 +752,7 @@ fn runSession(
                         const m = detector.matchTemplates(&config.wake_templates, 0.36);
                         detector.resetUtterance();
                         if (m.matched) {
-                            awake = true;
-                            awake_idle_frames = 0;
-                            thinking = false;
-                            snd.triggerBeep();
-                            pushMood(.listening);
+                            woke_now = true;
                             const dist_milli: u32 = @intFromFloat(@max(0.0, m.best_dist * 1000.0));
                             log.info("离线唤醒词命中 (dist={d}/1000)，进入语音对话！", .{dist_milli});
                         }
@@ -721,13 +761,23 @@ fn runSession(
             } else if (kws_cnn.isBuiltinReady()) {
                 const c = cnn_det.feedPcm(&detector.fe, samples, fe.speech);
                 if (c.triggered) {
-                    awake = true;
-                    awake_idle_frames = 0;
-                    thinking = false;
-                    snd.triggerBeep();
-                    pushMood(.listening);
+                    woke_now = true;
                     const score_milli: u32 = @intFromFloat(@max(0.0, c.score * 1000.0));
                     log.info("内置唤醒词 {s} 命中 (score={d}/1000)，进入语音对话！", .{ kws_cnn.builtinName(), score_milli });
+                }
+            }
+            if (woke_now) {
+                awake = true;
+                awake_idle_frames = 0;
+                thinking = false;
+                rt_fifo_head = 0;
+                rt_fifo_count = 0;
+                snd.triggerBeep();
+                pushMood(.listening);
+                if (proto == .realtime and !rt_audio_ready and !rt_audio_opening) {
+                    if (!sendRealtimeAudioUpdate(ws, rt_mode, is_openai_official)) return;
+                    rt_audio_opening = true;
+                    rt_open_wait_frames = 0;
                 }
             }
             continue;
@@ -740,16 +790,24 @@ fn runSession(
         }
         was_active_speaking = active_speaking;
 
-        // 唤醒状态下若超过 ~25 秒无对话活动，自动回离线待机省流量 (20ms/帧 * 1250 = 25s)
+        // 唤醒状态下若超过空闲窗口无对话活动，自动回离线待机省流量并释放云端全双工会话
         if (hasAnyWakeWord()) {
-            if (fe.speech or active_speaking or listening or thinking) {
+            const idle_limit: u32 = if (proto == .realtime and rt_mode == .realtime) 2000 else 1250; // 原生全双工 40s / 三段式 25s
+            if (fe.speech or active_speaking or listening or thinking or rt_audio_opening) {
                 awake_idle_frames = 0;
             } else {
                 awake_idle_frames += 1;
-                if (awake_idle_frames >= 1250) {
+                if (awake_idle_frames >= idle_limit) {
                     awake = false;
                     thinking = false;
                     opus_acc_fill = 0;
+                    rt_fifo_head = 0;
+                    rt_fifo_count = 0;
+                    if (proto == .realtime and rt_mode == .realtime and !is_openai_official and (rt_audio_ready or rt_audio_opening)) {
+                        _ = sendRealtimeIdleUpdate(ws);
+                        rt_audio_ready = false;
+                        rt_audio_opening = false;
+                    }
                     pushMood(.idle);
                     log.info("空闲超时，已退回离线唤醒词待机", .{});
                     continue;
@@ -821,11 +879,17 @@ fn runSession(
                 // 播音期间（含 PSRAM 抖动缓冲与 I2S DMA 尾音排空期）仅在本地跑 AEC + 双讲打断检测，不向 Wi-Fi 发上行包
                 if (active_speaking) {
                     opus_acc_fill = 0;
+                    rt_fifo_head = 0;
+                    rt_fifo_count = 0;
                     thinking = false;
                     thinking_frames = 0;
                     if (fe.barge_in or ptt) {
                         log.info("Realtime 检测到说话打断，取消当前回复", .{});
                         const was_server_speaking = speaking;
+                        if (active_resp_id_len > 0) {
+                            @memcpy(ignored_resp_id[0..active_resp_id_len], active_resp_id[0..active_resp_id_len]);
+                            ignored_resp_id_len = active_resp_id_len;
+                        }
                         snd.abortPlayback();
                         speaking = false;
                         was_active_speaking = false;
@@ -845,6 +909,12 @@ fn runSession(
                         thinking = false;
                         thinking_frames = 0;
                         opus_acc_fill = 0;
+                        rt_fifo_head = 0;
+                        rt_fifo_count = 0;
+                        if (active_resp_id_len > 0) {
+                            @memcpy(ignored_resp_id[0..active_resp_id_len], active_resp_id[0..active_resp_id_len]);
+                            ignored_resp_id_len = active_resp_id_len;
+                        }
                         pushMood(.listening);
                         _ = wsSendText(ws, "{\"type\":\"response.cancel\"}");
                         _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
@@ -859,12 +929,30 @@ fn runSession(
                     }
                 }
 
-                // 对齐 EchoMe 浏览器前端：唤醒后连续平滑上传 60ms 帧，交由后端神经网络 FSMN-VAD + Paraformer 精准断句！
-                // 用户若说完想立刻手动提交，按一下 BOOT 键即可立即发送 commit（不提前锁死 thinking，等 response.created 再切思考态）
-                if (!sendRealtimePcm16k(ws, samples, opus_acc, &opus_acc_fill, pcm_24k, b64_buf, tx_buf)) return;
-                if (ptt) {
-                    if (!flushRealtimePcm16k(ws, opus_acc, &opus_acc_fill, pcm_24k, b64_buf, tx_buf)) return;
-                    if (!wsSendText(ws, "{\"type\":\"input_audio_buffer.commit\"}")) return;
+                // 若因长会话结束或切换刚唤醒尚未激活音频模态，立即发起 session.update 并在后台等待 session.updated
+                if (!rt_audio_ready) {
+                    if (!rt_audio_opening) {
+                        if (!sendRealtimeAudioUpdate(ws, rt_mode, is_openai_official)) return;
+                        rt_audio_opening = true;
+                        rt_open_wait_frames = 0;
+                    } else {
+                        rt_open_wait_frames += 1;
+                        if (rt_open_wait_frames >= 1250) { // 25s 握手超时重连
+                            log.warn("等待 Realtime 语音引擎就绪超时，触发重连", .{});
+                            return;
+                        }
+                    }
+                }
+
+                // 始终将当前 20ms 干净语音帧写入 4s PSRAM 环形预卷队列（握手期暂存首句语音，就绪期 6x 倍速平滑追帧且不溢出后端 16 槽通道）
+                pushRtFifo(rt_fifo, &rt_fifo_head, &rt_fifo_count, samples);
+
+                if (rt_audio_ready) {
+                    if (!drainRtFifoPaced(ws, rt_fifo, &rt_fifo_head, &rt_fifo_count, opus_acc, pcm_24k, b64_buf, tx_buf, 2)) return;
+                    if (ptt) {
+                        if (!flushRtFifoRemainder(ws, rt_fifo, &rt_fifo_head, &rt_fifo_count, opus_acc, pcm_24k, b64_buf, tx_buf)) return;
+                        if (!wsSendText(ws, "{\"type\":\"input_audio_buffer.commit\"}")) return;
+                    }
                 }
             },
         }
@@ -926,51 +1014,110 @@ fn handleXiaozhiJson(
     }
 }
 
-fn sendRealtimePcm16k(
+const realtime_instructions =
+    "你是桌面语音宠物MiniBot。回复必须简短自然、干脆利落，每次1到2句话（40字以内）。仅当用户明确要求调亮度、调音量、切表情或控制空调电视风扇时才调用工具；日常对话或未询问设备状态时严禁调用get_device_status。";
+
+fn sendRealtimeIdleUpdate(ws: TransportHandle) bool {
+    return wsSendText(ws, "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"text\"]}}");
+}
+
+fn sendRealtimeAudioUpdate(ws: TransportHandle, rt_mode: config.RealtimeMode, is_openai_official: bool) bool {
+    if (is_openai_official) {
+        const upd = "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"" ++ realtime_instructions ++ "\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"},\"tools\":" ++ tools.realtime_tools_json ++ ",\"tool_choice\":\"auto\"}}";
+        return wsSendText(ws, upd);
+    }
+    return switch (rt_mode) {
+        .pipeline => wsSendText(
+            ws,
+            "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"" ++ realtime_instructions ++ "\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"},\"tools\":" ++ tools.realtime_tools_json ++ ",\"tool_choice\":\"auto\",\"metadata\":{\"voice_mode\":\"pipeline\"}}}",
+        ),
+        .realtime => wsSendText(
+            ws,
+            "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"" ++ realtime_instructions ++ "\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"},\"tools\":" ++ tools.realtime_tools_json ++ ",\"tool_choice\":\"auto\",\"metadata\":{\"voice_mode\":\"realtime\"}}}",
+        ),
+    };
+}
+
+fn pushRtFifo(fifo: []i16, head: *usize, count: *usize, samples: []const i16) void {
+    if (samples.len == 0 or fifo.len == 0) return;
+    if (samples.len >= fifo.len) {
+        const tail_src = samples[samples.len - fifo.len ..];
+        @memcpy(fifo, tail_src);
+        head.* = 0;
+        count.* = fifo.len;
+        return;
+    }
+    if (count.* + samples.len > fifo.len) {
+        const drop = (count.* + samples.len) - fifo.len;
+        head.* = (head.* + drop) % fifo.len;
+        count.* -= drop;
+    }
+    const write_idx = (head.* + count.*) % fifo.len;
+    const first = @min(samples.len, fifo.len - write_idx);
+    @memcpy(fifo[write_idx .. write_idx + first], samples[0..first]);
+    if (first < samples.len) {
+        const rem = samples.len - first;
+        @memcpy(fifo[0..rem], samples[first..]);
+    }
+    count.* += samples.len;
+}
+
+fn popRtFifo(fifo: []const i16, head: *usize, count: *usize, out: []i16) usize {
+    const n = @min(count.*, out.len);
+    if (n == 0) return 0;
+    const first = @min(n, fifo.len - head.*);
+    @memcpy(out[0..first], fifo[head.* .. head.* + first]);
+    if (first < n) {
+        const rem = n - first;
+        @memcpy(out[first..n], fifo[0..rem]);
+    }
+    head.* = (head.* + n) % fifo.len;
+    count.* -= n;
+    return n;
+}
+
+fn drainRtFifoPaced(
     ws: TransportHandle,
-    samples: []const i16,
-    acc: []i16,
-    acc_fill: *usize,
+    fifo: []const i16,
+    head: *usize,
+    count: *usize,
+    chunk_buf: []i16,
     pcm_24k: []i16,
     b64_buf: []u8,
     tx_buf: []u8,
+    max_chunks: usize,
 ) bool {
-    var s_idx: usize = 0;
-    while (s_idx < samples.len) {
-        const need = acc.len - acc_fill.*;
-        const take = @min(need, samples.len - s_idx);
-        @memcpy(acc[acc_fill.* .. acc_fill.* + take], samples[s_idx .. s_idx + take]);
-        acc_fill.* += take;
-        s_idx += take;
-
-        if (acc_fill.* == acc.len) {
-            acc_fill.* = 0;
-            const up24 = dsp.upsample16kTo24k(acc, pcm_24k);
-            const bytes = std.mem.sliceAsBytes(up24);
-            const encoded = std.base64.standard.Encoder.encode(b64_buf, bytes);
-            const msg = std.fmt.bufPrint(
-                tx_buf,
-                "{{\"type\":\"input_audio_buffer.append\",\"audio\":\"{s}\"}}",
-                .{encoded},
-            ) catch return true;
-            if (!wsSendText(ws, msg)) return false;
-        }
+    var sent: usize = 0;
+    while (sent < max_chunks and count.* >= chunk_buf.len) : (sent += 1) {
+        _ = popRtFifo(fifo, head, count, chunk_buf);
+        const up24 = dsp.upsample16kTo24k(chunk_buf, pcm_24k);
+        const bytes = std.mem.sliceAsBytes(up24);
+        const encoded = std.base64.standard.Encoder.encode(b64_buf, bytes);
+        const msg = std.fmt.bufPrint(
+            tx_buf,
+            "{{\"type\":\"input_audio_buffer.append\",\"audio\":\"{s}\"}}",
+            .{encoded},
+        ) catch return true;
+        if (!wsSendText(ws, msg)) return false;
     }
     return true;
 }
 
-fn flushRealtimePcm16k(
+fn flushRtFifoRemainder(
     ws: TransportHandle,
-    acc: []i16,
-    acc_fill: *usize,
+    fifo: []const i16,
+    head: *usize,
+    count: *usize,
+    chunk_buf: []i16,
     pcm_24k: []i16,
     b64_buf: []u8,
     tx_buf: []u8,
 ) bool {
-    const even_len = acc_fill.* & ~@as(usize, 1);
-    acc_fill.* = 0;
+    if (!drainRtFifoPaced(ws, fifo, head, count, chunk_buf, pcm_24k, b64_buf, tx_buf, 64)) return false;
+    const rem = popRtFifo(fifo, head, count, chunk_buf);
+    const even_len = rem & ~@as(usize, 1);
     if (even_len == 0) return true;
-    const up24 = dsp.upsample16kTo24k(acc[0..even_len], pcm_24k);
+    const up24 = dsp.upsample16kTo24k(chunk_buf[0..even_len], pcm_24k);
     const bytes = std.mem.sliceAsBytes(up24);
     if (bytes.len == 0) return true;
     const encoded = std.base64.standard.Encoder.encode(b64_buf, bytes);
@@ -982,18 +1129,46 @@ fn flushRealtimePcm16k(
     return wsSendText(ws, msg);
 }
 
+fn jsonModalitiesHasAudio(json: []const u8) bool {
+    const idx = std.mem.indexOf(u8, json, "\"modalities\"") orelse return false;
+    const rest = json[idx + "\"modalities\"".len ..];
+    const open_br = std.mem.indexOfScalar(u8, rest, '[') orelse return false;
+    const after_open = rest[open_br + 1 ..];
+    const close_br = std.mem.indexOfScalar(u8, after_open, ']') orelse return false;
+    return std.mem.indexOf(u8, after_open[0..close_br], "\"audio\"") != null;
+}
+
 // ======================== OpenAI Realtime 消息处理 ========================
 
 fn handleRealtimeJson(
     ws: TransportHandle,
+    rt_mode: config.RealtimeMode,
     tx_buf: []u8,
     json: []const u8,
     pcm_out: []i16,
     speaking: *bool,
     thinking: *bool,
     rx_audio_chunks: *u32,
+    rt_audio_ready: *bool,
+    rt_audio_opening: *bool,
+    awake: *bool,
+    active_resp_id: *[96]u8,
+    active_resp_id_len: *usize,
+    ignored_resp_id: []const u8,
 ) void {
     const msg_type = extractJsonStr(json, "type") orelse return;
+
+    if (std.mem.eql(u8, msg_type, "session.updated")) {
+        const has_audio = jsonModalitiesHasAudio(json);
+        rt_audio_opening.* = false;
+        rt_audio_ready.* = has_audio;
+        if (has_audio) {
+            log.info("Realtime 语音会话已就绪 (mode={s})", .{@tagName(rt_mode)});
+        } else {
+            log.info("Realtime 已切至纯文本待机保活", .{});
+        }
+        return;
+    }
 
     if (std.mem.eql(u8, msg_type, "conversation.item.input_audio_transcription.completed")) {
         if (extractJsonStr(json, "transcript")) |tr| {
@@ -1002,7 +1177,21 @@ fn handleRealtimeJson(
         return;
     }
 
+    if (std.mem.eql(u8, msg_type, "response.audio_transcript.done")) {
+        if (extractJsonStr(json, "transcript")) |tr| {
+            if (tr.len > 0) log.info("AI 回复文本: {s}", .{tr});
+        }
+        return;
+    }
+
     if (std.mem.eql(u8, msg_type, "response.created")) {
+        if (extractJsonObject(json, "response")) |resp_obj| {
+            if (extractJsonStr(resp_obj, "id")) |rid| {
+                const n = @min(rid.len, active_resp_id.len);
+                @memcpy(active_resp_id[0..n], rid[0..n]);
+                active_resp_id_len.* = n;
+            }
+        }
         thinking.* = true;
         rx_audio_chunks.* = 0;
         pushMood(.thinking);
@@ -1027,6 +1216,7 @@ fn handleRealtimeJson(
     }
 
     if (std.mem.eql(u8, msg_type, "input_audio_buffer.speech_started")) {
+        if (g_audio) |snd| snd.abortPlayback();
         speaking.* = false;
         thinking.* = false;
         pushMood(.listening);
@@ -1040,6 +1230,14 @@ fn handleRealtimeJson(
     }
 
     if (std.mem.eql(u8, msg_type, "response.audio.delta")) {
+        if (extractJsonStr(json, "response_id")) |rid| {
+            if (ignored_resp_id.len > 0 and std.mem.eql(u8, rid, ignored_resp_id)) {
+                return;
+            }
+            const n = @min(rid.len, active_resp_id.len);
+            @memcpy(active_resp_id[0..n], rid[0..n]);
+            active_resp_id_len.* = n;
+        }
         if (!speaking.*) {
             if (g_audio) |snd| snd.allowPlayback();
         }
@@ -1072,12 +1270,43 @@ fn handleRealtimeJson(
         return;
     }
 
-    if (std.mem.eql(u8, msg_type, "response.audio.done") or std.mem.eql(u8, msg_type, "response.done") or std.mem.eql(u8, msg_type, "error")) {
+    if (std.mem.eql(u8, msg_type, "response.audio.done") or std.mem.eql(u8, msg_type, "response.done")) {
+        const rid_opt = if (std.mem.eql(u8, msg_type, "response.audio.done"))
+            extractJsonStr(json, "response_id")
+        else if (extractJsonObject(json, "response")) |ro|
+            extractJsonStr(ro, "id")
+        else
+            null;
+        if (rid_opt) |rid| {
+            if (ignored_resp_id.len > 0 and std.mem.eql(u8, rid, ignored_resp_id)) return;
+        }
         if (speaking.* and rx_audio_chunks.* > 0) {
             log.info("本轮 TTS 音频接收完成 (共 {d} 包)", .{rx_audio_chunks.*});
         } else if (thinking.*) {
             pushMood(.listening);
         }
+        thinking.* = false;
+        speaking.* = false;
+        if (g_audio) |snd| snd.finishPlaybackTurn();
+        return;
+    }
+
+    if (std.mem.eql(u8, msg_type, "error")) {
+        const code = extractJsonStr(json, "code") orelse "";
+        const err_msg = extractJsonStr(json, "message") orelse "";
+        log.warn("Realtime 服务端错误: code={s}, msg={s}", .{ code, err_msg });
+        if (std.mem.eql(u8, code, "voice_conflict") or std.mem.eql(u8, code, "voice_unavailable")) {
+            rt_audio_ready.* = false;
+            rt_audio_opening.* = false;
+        } else if (std.mem.eql(u8, code, "voice_busy")) {
+            rt_audio_ready.* = false;
+            rt_audio_opening.* = false;
+            if (hasAnyWakeWord()) {
+                awake.* = false;
+                pushMood(.idle);
+            }
+        }
+        if (thinking.*) pushMood(if (awake.*) .listening else .idle);
         thinking.* = false;
         speaking.* = false;
         if (g_audio) |snd| snd.finishPlaybackTurn();
