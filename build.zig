@@ -88,6 +88,7 @@ pub fn build(b: *std.Build) void {
     });
     const elf_file = link_cmd.addOutputFileArg("minibot.elf");
     link_cmd.addArtifactArg(app_obj);
+    link_cmd.addFileArg(b.path("libs/esp32s3/libopus.a"));
     link_cmd.addArg("@libs/esp32s3/link_flags.rsp");
     link_cmd.addFileInput(b.path("libs/esp32s3/link_flags.rsp"));
 
