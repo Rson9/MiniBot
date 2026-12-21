@@ -178,7 +178,7 @@ pub const Audio = struct {
     pub fn playStartupChime(self: *Audio) !void {
         try self.playTone(587.33, 140, 10000); // D5
         try self.playTone(880.00, 200, 10000); // A5
-        try self.playSilence(120);
+        try self.playSilence(220);
     }
 
     /// 播放短促清脆的交互提示音（220ms 静音稳稳冲刷全部 12×240=180ms DMA 缓冲）

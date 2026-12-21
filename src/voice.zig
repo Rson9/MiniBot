@@ -734,7 +734,7 @@ fn handleXiaozhiJson(
                 pushMood(.speaking);
             } else if (std.mem.eql(u8, st, "stop")) {
                 speaking.* = false;
-                if (g_audio) |snd| snd.playSilence(140) catch {};
+                if (g_audio) |snd| snd.playSilence(220) catch {};
                 pushMood(.idle);
             }
         }
