@@ -1,0 +1,564 @@
+//! 纯 Zig 双协议 AI 语音客户端
+//! 复用 ESP-IDF 原生 libtcp_transport.a (esp_transport_ws + mbedTLS + 根证书包)，零手搓 TLS/WS
+//!
+//! 已对接协议:
+//!   1. 小智协议 (Xiaozhi WebSocket): hello / listen / tts / llm emotion / Binary PCM16 / 红外指令
+//!   2. OpenAI Realtime 协议 (WebSocket): session.update / input_audio_buffer.append / response.audio.delta / server_vad
+
+const std = @import("std");
+const idf = @import("esp_idf");
+const sys = idf.sys;
+const config = @import("config.zig");
+const wifi = @import("wifi.zig");
+const audio = @import("audio.zig");
+const pet_face = @import("pet_face.zig");
+const ir = @import("ir.zig");
+
+const log = std.log.scoped(.voice);
+
+// ======================== esp_transport_ws / ssl / tcp C ABI ========================
+
+const TransportHandle = ?*anyopaque;
+const CrtBundleAttachFn = *const fn (?*anyopaque) callconv(.c) sys.esp_err_t;
+
+const WS_OPCODE_TEXT: c_int = 0x01;
+const WS_OPCODE_BINARY: c_int = 0x02;
+const WS_OPCODE_CLOSE: c_int = 0x08;
+const WS_OPCODE_PING: c_int = 0x09;
+const WS_OPCODE_PONG: c_int = 0x0A;
+const WS_OPCODE_FIN: c_int = 0x80;
+
+extern fn esp_transport_tcp_init() TransportHandle;
+extern fn esp_transport_ssl_init() TransportHandle;
+extern fn esp_transport_ssl_crt_bundle_attach(t: TransportHandle, crt_bundle_attach: CrtBundleAttachFn) void;
+extern fn esp_crt_bundle_attach(conf: ?*anyopaque) callconv(.c) sys.esp_err_t;
+extern fn esp_transport_ws_init(parent: TransportHandle) TransportHandle;
+extern fn esp_transport_ws_set_path(t: TransportHandle, path: [*:0]const u8) void;
+extern fn esp_transport_ws_set_headers(t: TransportHandle, headers: [*:0]const u8) sys.esp_err_t;
+extern fn esp_transport_connect(t: TransportHandle, host: [*:0]const u8, port: c_int, timeout_ms: c_int) c_int;
+extern fn esp_transport_read(t: TransportHandle, buffer: [*]u8, len: c_int, timeout_ms: c_int) c_int;
+extern fn esp_transport_poll_read(t: TransportHandle, timeout_ms: c_int) c_int;
+extern fn esp_transport_ws_send_raw(t: TransportHandle, opcode: c_int, b: [*]const u8, len: c_int, timeout_ms: c_int) c_int;
+extern fn esp_transport_ws_get_read_opcode(t: TransportHandle) c_int;
+extern fn esp_transport_ws_get_fin_flag(t: TransportHandle) bool;
+extern fn esp_transport_close(t: TransportHandle) c_int;
+extern fn esp_transport_destroy(t: TransportHandle) sys.esp_err_t;
+
+// ======================== 跨任务共享状态 ========================
+
+var g_audio: ?*audio.Audio = null;
+var g_ir: ?*const ir.IrTransceiver = null;
+var g_connected: bool = false;
+var g_reconnect_req: bool = false;
+var g_ptt_toggle: bool = false;
+var g_pending_mood: u8 = 0xFF;
+
+pub fn isConnected() bool {
+    return @atomicLoad(bool, &g_connected, .acquire);
+}
+
+pub fn requestReconnect() void {
+    @atomicStore(bool, &g_reconnect_req, true, .release);
+}
+
+/// 手动触发一次开始/停止说话（如按 BOOT 键或摸头）
+pub fn toggleListen() void {
+    @atomicStore(bool, &g_ptt_toggle, true, .release);
+}
+
+pub fn takePendingMood() ?pet_face.Mood {
+    const raw = @atomicRmw(u8, &g_pending_mood, .Xchg, 0xFF, .acq_rel);
+    if (raw == 0xFF) return null;
+    return std.enums.fromInt(pet_face.Mood, raw);
+}
+
+fn pushMood(m: pet_face.Mood) void {
+    @atomicStore(u8, &g_pending_mood, @intFromEnum(m), .release);
+}
+
+/// 启动后台双协议语音客户端任务
+pub fn start(snd: *audio.Audio, ir_dev: *const ir.IrTransceiver) !void {
+    g_audio = snd;
+    g_ir = ir_dev;
+    _ = try idf.rtos.Task.create(voiceTask, "zig_voice", 16384, null, 4);
+    log.info("语音客户端任务已启动 (支持小智协议 & OpenAI Realtime)", .{});
+}
+
+// ======================== URL 解析 ========================
+
+const ParsedUrl = struct {
+    is_wss: bool,
+    host: [128]u8 = @splat(0),
+    port: u16,
+    path: [160]u8 = @splat(0),
+
+    fn hostZ(self: *const ParsedUrl) [*:0]const u8 {
+        return @ptrCast(&self.host);
+    }
+    fn pathZ(self: *const ParsedUrl) [*:0]const u8 {
+        return @ptrCast(&self.path);
+    }
+};
+
+fn parseWsUrl(raw: []const u8) ?ParsedUrl {
+    const trimmed = std.mem.trim(u8, raw, " \r\n\t");
+    if (trimmed.len < 6) return null;
+
+    var is_wss = false;
+    var rest: []const u8 = trimmed;
+    if (std.mem.startsWith(u8, trimmed, "wss://")) {
+        is_wss = true;
+        rest = trimmed["wss://".len..];
+    } else if (std.mem.startsWith(u8, trimmed, "ws://")) {
+        rest = trimmed["ws://".len..];
+    } else {
+        return null;
+    }
+
+    var out = ParsedUrl{
+        .is_wss = is_wss,
+        .port = if (is_wss) 443 else 80,
+    };
+
+    const slash_idx = std.mem.indexOfScalar(u8, rest, '/');
+    const authority = if (slash_idx) |i| rest[0..i] else rest;
+    const path_slice = if (slash_idx) |i| rest[i..] else "/";
+
+    if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
+        const h = authority[0..colon];
+        const p_str = authority[colon + 1 ..];
+        if (h.len == 0 or h.len >= out.host.len) return null;
+        @memcpy(out.host[0..h.len], h);
+        out.port = std.fmt.parseInt(u16, p_str, 10) catch return null;
+    } else {
+        if (authority.len == 0 or authority.len >= out.host.len) return null;
+        @memcpy(out.host[0..authority.len], authority);
+    }
+
+    const plen = @min(path_slice.len, out.path.len - 1);
+    @memcpy(out.path[0..plen], path_slice[0..plen]);
+    return out;
+}
+
+// ======================== 主任务循环 ========================
+
+fn voiceTask(_: ?*anyopaque) callconv(.c) void {
+    // 使用 PSRAM 分配大缓冲，不占用内部 SRAM 和任务栈
+    var heap = idf.heap.HeapCapsAllocator.init(.{ .@"8bit" = true });
+    const alloc = heap.allocator();
+
+    const rx_buf = alloc.alloc(u8, 24576) catch return;
+    defer alloc.free(rx_buf);
+    const pcm_in = alloc.alloc(i16, 960) catch return; // 60ms @ 16kHz
+    defer alloc.free(pcm_in);
+    const b64_buf = alloc.alloc(u8, 4096) catch return;
+    defer alloc.free(b64_buf);
+    const tx_buf = alloc.alloc(u8, 4608) catch return;
+    defer alloc.free(tx_buf);
+    const pcm_out = alloc.alloc(i16, 8192) catch return;
+    defer alloc.free(pcm_out);
+
+    while (true) {
+        @atomicStore(bool, &g_connected, false, .release);
+
+        // 等待 Wi-Fi 连上且配置了服务端地址
+        if (wifi.getState() != .connected or config.settings.serverUrl().len == 0) {
+            idf.rtos.Task.delayMs(1000);
+            continue;
+        }
+
+        const url = parseWsUrl(config.settings.serverUrl()) orelse {
+            idf.rtos.Task.delayMs(3000);
+            continue;
+        };
+
+        const proto = config.settings.server_proto;
+        log.info("正在连接语音服务 ({s}): {s}", .{ @tagName(proto), config.settings.serverUrl() });
+
+        runSession(proto, &url, rx_buf, pcm_in, b64_buf, tx_buf, pcm_out);
+
+        @atomicStore(bool, &g_connected, false, .release);
+        pushMood(.idle);
+
+        // 若是用户修改配置触发重连，立刻重连；否则退避 3 秒
+        if (@atomicRmw(bool, &g_reconnect_req, .Xchg, false, .acq_rel)) {
+            idf.rtos.Task.delayMs(200);
+        } else {
+            idf.rtos.Task.delayMs(3000);
+        }
+    }
+}
+
+fn runSession(
+    proto: config.ServerProto,
+    url: *const ParsedUrl,
+    rx_buf: []u8,
+    pcm_in: []i16,
+    b64_buf: []u8,
+    tx_buf: []u8,
+    pcm_out: []i16,
+) void {
+    const parent = if (url.is_wss) blk: {
+        const ssl = esp_transport_ssl_init();
+        if (ssl == null) return;
+        esp_transport_ssl_crt_bundle_attach(ssl, esp_crt_bundle_attach);
+        break :blk ssl;
+    } else blk: {
+        const tcp = esp_transport_tcp_init();
+        if (tcp == null) return;
+        break :blk tcp;
+    };
+    defer _ = esp_transport_destroy(parent);
+
+    const ws = esp_transport_ws_init(parent);
+    if (ws == null) return;
+    defer {
+        _ = esp_transport_close(ws);
+        _ = esp_transport_destroy(ws);
+    }
+
+    esp_transport_ws_set_path(ws, url.pathZ());
+
+    // 组装不同协议的 HTTP Upgrade Headers
+    var hdr_buf: [512]u8 = @splat(0);
+    const token = config.settings.serverToken();
+    const hdr_str: []const u8 = switch (proto) {
+        .xiaozhi => blk: {
+            var mac: [6]u8 = @splat(0);
+            _ = sys.esp_wifi_get_mac(sys.WIFI_IF_STA, &mac);
+            break :blk if (token.len > 0)
+                std.fmt.bufPrint(
+                    &hdr_buf,
+                    "Protocol-Version: 1\r\nDevice-Id: {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\nClient-Id: minibot\r\nAuthorization: Bearer {s}\r\n",
+                    .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], token },
+                ) catch ""
+            else
+                std.fmt.bufPrint(
+                    &hdr_buf,
+                    "Protocol-Version: 1\r\nDevice-Id: {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\nClient-Id: minibot\r\n",
+                    .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5] },
+                ) catch "";
+        },
+        .realtime => blk: {
+            break :blk if (token.len > 0)
+                std.fmt.bufPrint(&hdr_buf, "Authorization: Bearer {s}\r\nOpenAI-Beta: realtime=v1\r\n", .{token}) catch ""
+            else
+                std.fmt.bufPrint(&hdr_buf, "OpenAI-Beta: realtime=v1\r\n", .{}) catch "";
+        },
+    };
+    if (hdr_str.len > 0) {
+        hdr_buf[hdr_str.len] = 0;
+        _ = esp_transport_ws_set_headers(ws, @ptrCast(&hdr_buf));
+    }
+
+    if (esp_transport_connect(ws, url.hostZ(), @intCast(url.port), 8000) < 0) {
+        log.warn("语音服务连接失败 ({s}:{d})", .{ std.mem.sliceTo(&url.host, 0), url.port });
+        return;
+    }
+
+    @atomicStore(bool, &g_connected, true, .release);
+    log.info("语音服务已连接 ({s})", .{@tagName(proto)});
+
+    // 建连握手
+    switch (proto) {
+        .xiaozhi => {
+            const hello = "{\"type\":\"hello\",\"version\":1,\"transport\":\"websocket\",\"audio_params\":{\"format\":\"pcm\",\"sample_rate\":16000,\"channels\":1,\"frame_duration\":60}}";
+            if (!wsSendText(ws, hello)) return;
+        },
+        .realtime => {
+            const upd = "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"你是一只可爱机灵的桌面小宠物，回答简短自然。\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"}}}";
+            if (!wsSendText(ws, upd)) return;
+        },
+    }
+
+    var session_id: [64]u8 = @splat(0);
+    var session_id_len: usize = 0;
+    var listening = false;
+    var speaking = false;
+    var silence_frames: u32 = 0;
+    var msg_len: usize = 0;
+    var msg_opcode: c_int = 0;
+
+    while (true) {
+        if (@atomicLoad(bool, &g_reconnect_req, .acquire) or wifi.getState() != .connected) {
+            return;
+        }
+
+        // 1. 接收服务端消息（短超时 15ms，保证音频发送低延迟）
+        const poll = esp_transport_poll_read(ws, 15);
+        if (poll < 0) return;
+        if (poll > 0) {
+            const space = rx_buf.len - msg_len;
+            const r = esp_transport_read(ws, rx_buf.ptr + msg_len, @intCast(space), 100);
+            if (r < 0) return;
+            if (r > 0) {
+                const op = esp_transport_ws_get_read_opcode(ws) & 0x0F;
+                if (msg_len == 0 and op != 0) msg_opcode = op;
+                msg_len += @intCast(r);
+                const fin = esp_transport_ws_get_fin_flag(ws);
+                if (fin or msg_len >= rx_buf.len) {
+                    if (msg_opcode == WS_OPCODE_CLOSE) return;
+                    if (msg_opcode == WS_OPCODE_PING) {
+                        _ = esp_transport_ws_send_raw(ws, WS_OPCODE_PONG | WS_OPCODE_FIN, rx_buf.ptr, @intCast(msg_len), 1000);
+                    } else if (msg_opcode == WS_OPCODE_BINARY) {
+                        // 小智协议下行二进制 PCM16 音频直接播放
+                        playRawPcmBytes(rx_buf[0..msg_len]);
+                    } else if (msg_opcode == WS_OPCODE_TEXT) {
+                        switch (proto) {
+                            .xiaozhi => handleXiaozhiJson(
+                                rx_buf[0..msg_len],
+                                &session_id,
+                                &session_id_len,
+                                &speaking,
+                            ),
+                            .realtime => handleRealtimeJson(
+                                rx_buf[0..msg_len],
+                                pcm_out,
+                                &speaking,
+                            ),
+                        }
+                    }
+                    msg_len = 0;
+                }
+            }
+        }
+
+        // 2. 采集麦克风并按对应协议上行音频
+        const snd = g_audio orelse continue;
+        const samples_read = snd.readMicPcm16Timeout(pcm_in, 20) catch 0;
+        if (samples_read == 0) continue;
+
+        const samples = pcm_in[0..samples_read];
+        const energy = calcAvgAbs(samples);
+
+        switch (proto) {
+            .xiaozhi => {
+                // 支持按键/摸头切换或简易能量触发说话
+                const ptt = @atomicRmw(bool, &g_ptt_toggle, .Xchg, false, .acq_rel);
+                if (!listening and !speaking and (ptt or energy > 650)) {
+                    listening = true;
+                    silence_frames = 0;
+                    pushMood(.listening);
+                    const msg = std.fmt.bufPrint(
+                        tx_buf,
+                        "{{\"session_id\":\"{s}\",\"type\":\"listen\",\"state\":\"start\",\"mode\":\"manual\"}}",
+                        .{session_id[0..session_id_len]},
+                    ) catch continue;
+                    if (!wsSendText(ws, msg)) return;
+                } else if (listening) {
+                    const bytes = std.mem.sliceAsBytes(samples);
+                    if (!wsSendBinary(ws, bytes)) return;
+
+                    if (energy < 320) {
+                        silence_frames += 1;
+                    } else {
+                        silence_frames = 0;
+                    }
+                    if (ptt or silence_frames >= 20) {
+                        listening = false;
+                        pushMood(.thinking);
+                        const msg = std.fmt.bufPrint(
+                            tx_buf,
+                            "{{\"session_id\":\"{s}\",\"type\":\"listen\",\"state\":\"stop\"}}",
+                            .{session_id[0..session_id_len]},
+                        ) catch continue;
+                        if (!wsSendText(ws, msg)) return;
+                    }
+                }
+            },
+            .realtime => {
+                // OpenAI Realtime 全双工流式上行 Base64 PCM16（server_vad 自动断句和打断）
+                const bytes = std.mem.sliceAsBytes(samples);
+                const encoded = std.base64.standard.Encoder.encode(b64_buf, bytes);
+                const msg = std.fmt.bufPrint(
+                    tx_buf,
+                    "{{\"type\":\"input_audio_buffer.append\",\"audio\":\"{s}\"}}",
+                    .{encoded},
+                ) catch continue;
+                if (!wsSendText(ws, msg)) return;
+            },
+        }
+    }
+}
+
+// ======================== 小智协议消息处理 ========================
+
+fn handleXiaozhiJson(
+    json: []const u8,
+    session_id: *[64]u8,
+    session_id_len: *usize,
+    speaking: *bool,
+) void {
+    const msg_type = extractJsonStr(json, "type") orelse return;
+
+    if (std.mem.eql(u8, msg_type, "hello")) {
+        if (extractJsonStr(json, "session_id")) |sid| {
+            const n = @min(sid.len, session_id.len);
+            @memcpy(session_id[0..n], sid[0..n]);
+            session_id_len.* = n;
+            log.info("小智握手成功 (session={s})", .{sid});
+        }
+        pushMood(.happy);
+        return;
+    }
+
+    if (std.mem.eql(u8, msg_type, "tts")) {
+        if (extractJsonStr(json, "state")) |st| {
+            if (std.mem.eql(u8, st, "start") or std.mem.eql(u8, st, "sentence_start")) {
+                speaking.* = true;
+                pushMood(.speaking);
+            } else if (std.mem.eql(u8, st, "stop")) {
+                speaking.* = false;
+                pushMood(.idle);
+            }
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, msg_type, "llm")) {
+        if (extractJsonStr(json, "emotion")) |emo| {
+            if (mapEmotion(emo)) |m| pushMood(m);
+        }
+        return;
+    }
+
+    // 支持服务端下发红外家电控制指令: {"type":"ir","kind":"ac","brand":0,"power":1,"temp":26,"mode":0}
+    if (std.mem.eql(u8, msg_type, "ir")) {
+        dispatchIrCommand(json);
+    }
+}
+
+// ======================== OpenAI Realtime 消息处理 ========================
+
+fn handleRealtimeJson(json: []const u8, pcm_out: []i16, speaking: *bool) void {
+    const msg_type = extractJsonStr(json, "type") orelse return;
+
+    if (std.mem.eql(u8, msg_type, "input_audio_buffer.speech_started")) {
+        speaking.* = false;
+        pushMood(.listening);
+        return;
+    }
+
+    if (std.mem.eql(u8, msg_type, "input_audio_buffer.speech_stopped")) {
+        pushMood(.thinking);
+        return;
+    }
+
+    if (std.mem.eql(u8, msg_type, "response.audio.delta")) {
+        speaking.* = true;
+        pushMood(.speaking);
+        if (extractJsonStr(json, "delta")) |b64| {
+            const out_bytes = std.mem.sliceAsBytes(pcm_out);
+            const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return;
+            if (dec_len <= out_bytes.len) {
+                std.base64.standard.Decoder.decode(out_bytes[0..dec_len], b64) catch return;
+                playRawPcmBytes(out_bytes[0..dec_len]);
+            }
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, msg_type, "response.audio.done") or std.mem.eql(u8, msg_type, "response.done")) {
+        speaking.* = false;
+        pushMood(.idle);
+        return;
+    }
+
+    if (std.mem.eql(u8, msg_type, "ir")) {
+        dispatchIrCommand(json);
+    }
+}
+
+// ======================== 红外与音频工具函数 ========================
+
+fn dispatchIrCommand(json: []const u8) void {
+    const ir_dev = g_ir orelse return;
+    const brand_u8: u8 = @intCast(extractJsonInt(json, "brand") orelse 0);
+    const kind_str = extractJsonStr(json, "kind") orelse "ac";
+
+    if (std.mem.eql(u8, kind_str, "ac")) {
+        const brand = std.enums.fromInt(ir.AcBrand, brand_u8) orelse .gree;
+        const power = (extractJsonInt(json, "power") orelse 1) != 0;
+        const temp: u8 = @intCast(std.math.clamp(extractJsonInt(json, "temp") orelse 26, 16, 30));
+        const mode = std.enums.fromInt(ir.AcMode, @as(u8, @intCast(extractJsonInt(json, "mode") orelse 0))) orelse .cool;
+        const fan = std.enums.fromInt(ir.AcFan, @as(u8, @intCast(extractJsonInt(json, "fan") orelse 0))) orelse .auto;
+        const swing = (extractJsonInt(json, "swing") orelse 0) != 0;
+        ir_dev.sendAc(brand, .{ .power = power, .temp = temp, .mode = mode, .fan = fan, .swing = swing });
+        log.info("语音触发空调红外: brand={s}, power={}, temp={d}", .{ @tagName(brand), power, temp });
+    } else {
+        const kind: ir.DeviceKind = if (std.mem.eql(u8, kind_str, "fan")) .fan else .tv;
+        const key = std.enums.fromInt(ir.PresetKey, @as(u8, @intCast(extractJsonInt(json, "key") orelse 0))) orelse .power;
+        ir_dev.sendPresetKey(kind, brand_u8, key);
+        log.info("语音触发家电红外: kind={s}, brand={d}, key={s}", .{ @tagName(kind), brand_u8, @tagName(key) });
+    }
+    pushMood(.happy);
+}
+
+fn playRawPcmBytes(bytes: []const u8) void {
+    const snd = g_audio orelse return;
+    const sample_count = bytes.len / 2;
+    if (sample_count == 0) return;
+    const ptr: [*]const i16 = @ptrCast(@alignCast(bytes.ptr));
+    snd.playPcmScaled(ptr[0..sample_count], config.settings.volume) catch {};
+}
+
+fn wsSendText(ws: TransportHandle, data: []const u8) bool {
+    return esp_transport_ws_send_raw(ws, WS_OPCODE_TEXT | WS_OPCODE_FIN, data.ptr, @intCast(data.len), 2000) >= 0;
+}
+
+fn wsSendBinary(ws: TransportHandle, data: []const u8) bool {
+    return esp_transport_ws_send_raw(ws, WS_OPCODE_BINARY | WS_OPCODE_FIN, data.ptr, @intCast(data.len), 2000) >= 0;
+}
+
+fn calcAvgAbs(samples: []const i16) u32 {
+    if (samples.len == 0) return 0;
+    var sum: u64 = 0;
+    for (samples) |s| sum += @abs(s);
+    return @intCast(sum / samples.len);
+}
+
+fn mapEmotion(emo: []const u8) ?pet_face.Mood {
+    if (std.mem.eql(u8, emo, "happy") or std.mem.eql(u8, emo, "laughing") or std.mem.eql(u8, emo, "loving")) return .happy;
+    if (std.mem.eql(u8, emo, "angry")) return .angry;
+    if (std.mem.eql(u8, emo, "embarrassed") or std.mem.eql(u8, emo, "shy")) return .shy;
+    if (std.mem.eql(u8, emo, "surprised") or std.mem.eql(u8, emo, "shocked")) return .shocked;
+    if (std.mem.eql(u8, emo, "sleepy") or std.mem.eql(u8, emo, "sad")) return .sleepy;
+    if (std.mem.eql(u8, emo, "thinking") or std.mem.eql(u8, emo, "confused")) return .thinking;
+    if (std.mem.eql(u8, emo, "neutral")) return .idle;
+    return null;
+}
+
+/// 极简零分配 JSON 字符串字段提取器: `"key":"value"`
+fn extractJsonStr(json: []const u8, key: []const u8) ?[]const u8 {
+    var pat_buf: [48]u8 = undefined;
+    const pat = std.fmt.bufPrint(&pat_buf, "\"{s}\"", .{key}) catch return null;
+    const idx = std.mem.indexOf(u8, json, pat) orelse return null;
+    var i = idx + pat.len;
+    while (i < json.len and (json[i] == ' ' or json[i] == ':')) : (i += 1) {}
+    if (i >= json.len or json[i] != '"') return null;
+    i += 1;
+    const begin = i;
+    while (i < json.len) : (i += 1) {
+        if (json[i] == '\\' and i + 1 < json.len) {
+            i += 1;
+            continue;
+        }
+        if (json[i] == '"') return json[begin..i];
+    }
+    return null;
+}
+
+/// 极简零分配 JSON 整数字段提取器: `"key":123`
+fn extractJsonInt(json: []const u8, key: []const u8) ?i32 {
+    var pat_buf: [48]u8 = undefined;
+    const pat = std.fmt.bufPrint(&pat_buf, "\"{s}\"", .{key}) catch return null;
+    const idx = std.mem.indexOf(u8, json, pat) orelse return null;
+    var i = idx + pat.len;
+    while (i < json.len and (json[i] == ' ' or json[i] == ':')) : (i += 1) {}
+    if (i >= json.len) return null;
+    const begin = i;
+    if (json[i] == '-') i += 1;
+    while (i < json.len and json[i] >= '0' and json[i] <= '9') : (i += 1) {}
+    if (i == begin) return null;
+    return std.fmt.parseInt(i32, json[begin..i], 10) catch null;
+}

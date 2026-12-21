@@ -1,0 +1,17 @@
+.{
+    .name = .minibot,
+    .version = "0.1.0",
+    .fingerprint = 0xc684006fc09a46a0,
+    .dependencies = .{},
+    .paths = .{
+        "src",
+        "imports",
+        "tools",
+        "libs",
+        "build.zig",
+        "build.zig.zon",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "README.md",
+    },
+}
