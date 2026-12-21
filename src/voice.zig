@@ -473,6 +473,7 @@ fn runSession(
     var session_id_len: usize = 0;
     var listening = false;
     var speaking = false;
+    var was_active_speaking = false;
     var silence_frames: u32 = 0;
     var msg_len: usize = 0;
     var msg_opcode: c_int = 0;
@@ -493,9 +494,9 @@ fn runSession(
             return;
         }
 
-        // 每 5 轮主动让出 1 个 FreeRTOS Tick 给 IDLE1 喂看门狗，防止长语音连续播音触发 5s WDT 重启
+        // 每 25 轮 (~500ms) 兜底让出 1 个 FreeRTOS Tick 给 IDLE1 喂看门狗，零感知延迟
         wdt_yield_cnt += 1;
-        if (wdt_yield_cnt >= 5) {
+        if (wdt_yield_cnt >= 25) {
             wdt_yield_cnt = 0;
             idf.rtos.Task.delay(1);
         }
@@ -614,9 +615,16 @@ fn runSession(
             continue;
         }
 
+        // 服务端流式下发中 或 PSRAM 抖动缓冲仍在播音，均视为正在说话（保持 AEC 打断与防回声回灌）
+        const active_speaking = speaking or snd.isPlaying();
+        if (!active_speaking and was_active_speaking) {
+            pushMood(.idle);
+        }
+        was_active_speaking = active_speaking;
+
         // 唤醒状态下若超过 ~20 秒无对话活动，自动回离线待机省流量 (20ms/帧 * 1000 = 20s)
         if (hasAnyWakeWord()) {
-            if (fe.speech or speaking or listening) {
+            if (fe.speech or active_speaking or listening) {
                 awake_idle_frames = 0;
             } else {
                 awake_idle_frames += 1;
@@ -632,7 +640,7 @@ fn runSession(
         switch (proto) {
             .xiaozhi => {
                 // 播音期间检测到用户插话打断或按键打断：立即闭嘴并通知服务端 abort
-                if (speaking and (fe.barge_in or ptt)) {
+                if (active_speaking and (fe.barge_in or ptt)) {
                     log.info("检测到说话打断，立即停止播音", .{});
                     snd.abortPlayback();
                     speaking = false;
@@ -656,7 +664,7 @@ fn runSession(
                     continue;
                 }
 
-                if (!listening and !speaking and (ptt or fe.speech)) {
+                if (!listening and !active_speaking and (ptt or fe.speech)) {
                     listening = true;
                     silence_frames = 0;
                     opus_acc_fill = 0;
@@ -690,12 +698,13 @@ fn runSession(
                 }
             },
             .realtime => {
-                // 播音期间仅在本地跑 AEC + 双讲打断检测，不向 Wi-Fi 狂发上行包（消除半双工射频碰撞与回声串音）
-                if (speaking) {
+                // 播音期间（含 PSRAM 抖动缓冲播音中）仅在本地跑 AEC + 双讲打断检测，不向 Wi-Fi 发上行包
+                if (active_speaking) {
                     if (fe.barge_in or ptt) {
                         log.info("Realtime 检测到说话打断，取消当前回复", .{});
                         snd.abortPlayback();
                         speaking = false;
+                        was_active_speaking = false;
                         opus_acc_fill = 0;
                         pushMood(.listening);
                         if (!wsSendText(ws, "{\"type\":\"response.cancel\"}")) return;
@@ -768,8 +777,7 @@ fn handleXiaozhiJson(
                 pushMood(.speaking);
             } else if (std.mem.eql(u8, st, "stop")) {
                 speaking.* = false;
-                if (g_audio) |snd| snd.playSilence(220) catch {};
-                pushMood(.idle);
+                if (g_audio) |snd| snd.finishPlaybackTurn();
             }
         }
         return;
@@ -843,8 +851,7 @@ fn handleRealtimeJson(ws: TransportHandle, tx_buf: []u8, json: []const u8, pcm_o
 
     if (std.mem.eql(u8, msg_type, "response.audio.done") or std.mem.eql(u8, msg_type, "response.done")) {
         speaking.* = false;
-        if (g_audio) |snd| snd.playSilence(220) catch {};
-        pushMood(.idle);
+        if (g_audio) |snd| snd.finishPlaybackTurn();
         return;
     }
 
