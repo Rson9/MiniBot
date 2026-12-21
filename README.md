@@ -3,7 +3,7 @@
 ![Zig](https://img.shields.io/badge/Zig-0.17--xtensa-F7A41D?style=flat-square&logo=zig&logoColor=white)
 ![ESP32-S3](https://img.shields.io/badge/ESP32--S3-N16R8-E7352C?style=flat-square&logo=espressif&logoColor=white)
 ![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v6.1.1-2563EB?style=flat-square)
-![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-10B981?style=flat-square)
+![License](https://img.shields.io/badge/License-Apache--2.0-10B981?style=flat-square)
 
 专为 **ESP32-S3-N16R8**（16MB Flash + 8MB Octal PSRAM）打造的 **100% 纯 Zig** 智能家居 AI 语音桌宠固件。
 
@@ -100,4 +100,4 @@ zig build update-idf -Didf=v6.1.1
 
 ## 开源协议
 
-本项目采用 [MIT](LICENSE-MIT) / [Apache-2.0](LICENSE-APACHE) 双协议开源。
+本项目采用 [Apache-2.0](LICENSE) 协议开源。

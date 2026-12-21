@@ -10,8 +10,7 @@
         "libs",
         "build.zig",
         "build.zig.zon",
-        "LICENSE-APACHE",
-        "LICENSE-MIT",
+        "LICENSE",
         "README.md",
     },
 }
