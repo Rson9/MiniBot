@@ -38,7 +38,8 @@
 │   ├── hal/            # 自研纯 Zig 裸机外设驱动 (gpio / spi / rmt)
 │   ├── st7789.zig      # 1.54 寸 240x240 彩屏 + LEDC PWM 调光
 │   ├── pet_face.zig    # 纯 Zig 程序化动态表情渲染引擎
-│   ├── audio.zig       # I2S 双总线录音/播音 + 异步提示音
+│   ├── audio.zig       # I2S 双总线录音/播音 + 异步提示音 + AEC 参考通道
+│   ├── dsp.zig         # 纯 Zig 声学前端 (HPF 去直流 / NLMS 回声消除 / 双讲打断 / 自适应降噪 VAD)
 │   ├── ir.zig          # 红外收发与主流空调/电视/风扇协议库
 │   ├── wifi.zig        # Wi-Fi STA / SoftAP 配网与周边扫描
 │   ├── ble.zig         # NimBLE 蓝牙 GATT 服务

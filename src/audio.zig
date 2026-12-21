@@ -7,6 +7,7 @@ const idf = @import("esp_idf");
 const sys = idf.sys;
 const board = @import("board.zig");
 const config = @import("config.zig");
+const dsp = @import("dsp.zig");
 
 /// 与 ESP-IDF v6.1.1 driver/i2s_std.h (ESP32-S3 HW_VERSION_2) 严格对齐
 const I2sStdClkConfig = extern struct {
@@ -50,6 +51,8 @@ extern fn i2s_channel_init_std_mode(handle: sys.i2s_chan_handle_t, std_cfg: *con
 pub const Audio = struct {
     rx_chan: sys.i2s_chan_handle_t = null,
     tx_chan: sys.i2s_chan_handle_t = null,
+    ref_ring: dsp.RefRing = .{},
+    playback_aborted: bool = false,
 
     pub fn init() !Audio {
         var self = Audio{};
@@ -116,21 +119,44 @@ pub const Audio = struct {
         try idf.i2s.channelWrite(self.tx_chan, bytes.ptr, bytes.len, &written, 1000);
     }
 
-    /// 按音量百分比 (0..100) 缩放后播放 16-bit PCM 音频
+    /// 按音量百分比 (0..100) 缩放后播放 16-bit PCM 音频，并同步喂给 AEC 参考队列
     pub fn playPcmScaled(self: *Audio, samples: []const i16, volume: u8) !void {
         if (volume == 0 or samples.len == 0) return;
-        if (volume >= 100) return self.playPcm(samples);
+        if (@atomicLoad(bool, &self.playback_aborted, .acquire)) return;
+        if (volume >= 100) {
+            self.ref_ring.push(samples);
+            return self.playPcm(samples);
+        }
         var buf: [512]i16 = undefined;
         const scale: i32 = @min(volume, 100);
         var offset: usize = 0;
         while (offset < samples.len) {
+            if (@atomicLoad(bool, &self.playback_aborted, .acquire)) return;
             const n = @min(buf.len, samples.len - offset);
             for (0..n) |i| {
                 buf[i] = @intCast(@divTrunc(@as(i32, samples[offset + i]) * scale, 100));
             }
+            self.ref_ring.push(buf[0..n]);
             try self.playPcm(buf[0..n]);
             offset += n;
         }
+    }
+
+    /// 供声学前端取出同步的喇叭播放参考波形
+    pub fn popSpeakerRef(self: *Audio, out: []i16) bool {
+        return self.ref_ring.pop(out);
+    }
+
+    /// 用户插话打断时立刻中止播音并冲刷静音
+    pub fn abortPlayback(self: *Audio) void {
+        @atomicStore(bool, &self.playback_aborted, true, .release);
+        self.ref_ring.clear();
+        self.playSilence(140) catch {};
+    }
+
+    /// 新一轮播音开始前清除打断标志
+    pub fn allowPlayback(self: *Audio) void {
+        @atomicStore(bool, &self.playback_aborted, false, .release);
     }
 
     /// 播放一段静音，冲刷掉 I2S DMA 环形缓冲里的残留声音
