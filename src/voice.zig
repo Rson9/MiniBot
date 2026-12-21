@@ -103,7 +103,7 @@ fn pushMood(m: pet_face.Mood) void {
 pub fn start(snd: *audio.Audio, ir_dev: *const ir.IrTransceiver) !void {
     g_audio = snd;
     g_ir = ir_dev;
-    _ = try idf.rtos.Task.create(voiceTask, "zig_voice", 16384, null, 4);
+    _ = try idf.rtos.Task.create(voiceTask, "zig_voice", 24576, null, 4);
     log.info("语音客户端任务已启动 (支持小智协议 & OpenAI Realtime)", .{});
 }
 

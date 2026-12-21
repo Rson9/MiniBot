@@ -48,10 +48,12 @@ const I2sStdConfig = extern struct {
 
 extern fn i2s_channel_init_std_mode(handle: sys.i2s_chan_handle_t, std_cfg: *const I2sStdConfig) sys.esp_err_t;
 
+/// 静态 BSS 喇叭参考环形缓冲（16 KB，不占用 main_task 任务栈）
+var g_ref_ring: dsp.RefRing = .{};
+
 pub const Audio = struct {
     rx_chan: sys.i2s_chan_handle_t = null,
     tx_chan: sys.i2s_chan_handle_t = null,
-    ref_ring: dsp.RefRing = .{},
     playback_aborted: bool = false,
 
     pub fn init() !Audio {
@@ -124,7 +126,7 @@ pub const Audio = struct {
         if (volume == 0 or samples.len == 0) return;
         if (@atomicLoad(bool, &self.playback_aborted, .acquire)) return;
         if (volume >= 100) {
-            self.ref_ring.push(samples);
+            g_ref_ring.push(samples);
             return self.playPcm(samples);
         }
         var buf: [512]i16 = undefined;
@@ -136,21 +138,21 @@ pub const Audio = struct {
             for (0..n) |i| {
                 buf[i] = @intCast(@divTrunc(@as(i32, samples[offset + i]) * scale, 100));
             }
-            self.ref_ring.push(buf[0..n]);
+            g_ref_ring.push(buf[0..n]);
             try self.playPcm(buf[0..n]);
             offset += n;
         }
     }
 
     /// 供声学前端取出同步的喇叭播放参考波形
-    pub fn popSpeakerRef(self: *Audio, out: []i16) bool {
-        return self.ref_ring.pop(out);
+    pub fn popSpeakerRef(_: *Audio, out: []i16) bool {
+        return g_ref_ring.pop(out);
     }
 
     /// 用户插话打断时立刻中止播音并冲刷静音
     pub fn abortPlayback(self: *Audio) void {
         @atomicStore(bool, &self.playback_aborted, true, .release);
-        self.ref_ring.clear();
+        g_ref_ring.clear();
         self.playSilence(140) catch {};
     }
 
