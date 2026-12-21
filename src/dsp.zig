@@ -102,7 +102,7 @@ pub const AecFilter = struct {
     x_hist: [taps]f32 = @splat(0),
     hist_pos: usize = 0,
     mu: f32 = 0.25,
-    ref_peak_hist: [12]f32 = @splat(0), // 覆盖 240ms (I2S TX DMA 160ms + 腔体声学延迟) 喇叭峰值包络
+    ref_peak_hist: [16]f32 = @splat(0), // 覆盖 320ms (I2S TX DMA 160ms + RX 20ms + 腔体余振) 喇叭峰值包络
     ref_peak_idx: u8 = 0,
 
     /// 处理单帧：in_out 为麦克风输入（原地输出回声消除后的干净信号），ref 为喇叭参考
@@ -136,8 +136,8 @@ pub const AecFilter = struct {
             return .{ .far_active = false, .barge_in = false };
         }
 
-        // 近端大声插话判定：必须明显高于近 240ms 喇叭峰值包络与近场人声绝对门限，杜绝二合一麦放模块自打断
-        const prelim_double_talk = mic_rms > @max(recent_ref_peak * 2.2, 0.16);
+        // 近端插话初判：适配 26% 功放标定后的真实声学耦合比例，正常说话音量 (30~60cm, RMS ~0.06+) 即可灵敏触发，同时高于喇叭包络防自打断
+        const prelim_double_talk = mic_rms > @max(recent_ref_peak * 1.65, 0.060);
         if (!ref_now_active) {
             if (!prelim_double_talk) {
                 for (0..n) |i| {
@@ -181,8 +181,8 @@ pub const AecFilter = struct {
         }
 
         const err_rms = @sqrt(err_pow_sum / nf);
-        // 双讲打断判定：消除回声后的残差仍明显高于近 240ms 喇叭峰值包络与近场门限
-        const barge_in = (err_rms > 0.16 and err_rms > recent_ref_peak * 1.8) or prelim_double_talk;
+        // 双讲打断判定：AEC 抵消回声后的近端残差高于近 320ms 喇叭包络 1.38x 且超过正常说话底限 (0.052)
+        const barge_in = (err_rms > 0.052 and err_rms > recent_ref_peak * 1.38) or prelim_double_talk;
 
         // 单讲播音期间（无用户插话），对微弱残余回声做平滑压制 (-16 dB)
         if (!barge_in) {
@@ -265,12 +265,13 @@ pub const AudioFrontEnd = struct {
         }
         const speech = raw_speech or (self.speech_hangover > 0);
 
+        // 漏积分双讲确认 (+2 / -1)：容忍汉语辅音与音节间 20~40ms 短暂能量低谷（不再一帧跌落就归零），约 80~100ms 正常说话即灵敏打断！
         if (aec_res.far_active and aec_res.barge_in) {
-            if (self.barge_in_streak < 16) self.barge_in_streak += 1;
-        } else {
-            self.barge_in_streak = 0;
+            self.barge_in_streak = @min(self.barge_in_streak + 2, 16);
+        } else if (self.barge_in_streak > 0) {
+            self.barge_in_streak -= 1;
         }
-        const confirmed_barge_in = self.barge_in_streak >= 8; // 连续 8 帧 (160ms) 强近场人声确认真插话
+        const confirmed_barge_in = aec_res.far_active and (self.barge_in_streak >= 8);
 
         // 5. 输出增益：单讲收音时保持连续自然波形（1.35x 清晰度增益，严禁 0.18 硬门限切碎辅音导致 ASR 误识！）；
         //    仅在远端喇叭播音且无插话时配合 AEC 进一步压低残余回声。

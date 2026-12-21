@@ -264,11 +264,15 @@ fn run() !void {
         }
         was_boot = boot_now;
 
-        // TTP223 摸头互动
+        // TTP223 摸头互动（说话中摸头可直接打断闭嘴；待机时摸头切换表情）
         const touch_now = touch_pin.read();
         if (touch_now and !was_touch) {
-            mood_idx = (mood_idx + 1) % moods.len;
-            face.mood = moods[mood_idx];
+            if (voice.isConnected() and snd.isPlaying()) {
+                voice.toggleListen();
+            } else {
+                mood_idx = (mood_idx + 1) % moods.len;
+                face.mood = moods[mood_idx];
+            }
         }
         was_touch = touch_now;
 

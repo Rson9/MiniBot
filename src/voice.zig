@@ -812,6 +812,10 @@ fn runSession(
         const active_speaking = speaking or hw_playing;
         if (!active_speaking and was_active_speaking) {
             tool_mood_frames = 0;
+            // 自然播音结束时清空播音期滚动预卷，防止最后几帧喇叭尾音误送给 ASR
+            rt_fifo_head = 0;
+            rt_fifo_count = 0;
+            cnn_det.reset();
             pushMood(if (awake) .listening else .idle);
         } else if (tool_mood_frames > 0 and !active_speaking and !thinking) {
             tool_mood_frames -= 1;
@@ -907,16 +911,21 @@ fn runSession(
                 }
             },
             .realtime => {
-                // 播音期间（含 PSRAM 抖动缓冲与 I2S DMA 尾音排空期）仅在本地跑 AEC + 双讲打断检测，不向 Wi-Fi 发上行包
+                // 播音期间（含 PSRAM 抖动缓冲与 I2S DMA 尾音排空期）仅在本地跑 AEC + 双讲打断 + 远场唤醒词打断检测，不向 Wi-Fi 发上行包
                 if (active_speaking) {
                     opus_acc_fill = 0;
-                    rt_fifo_head = 0;
-                    rt_fifo_count = 0;
                     thinking = false;
                     thinking_frames = 0;
-                    if (fe.barge_in or ptt) {
-                        log.info("Realtime 检测到说话打断，取消当前回复", .{});
-                        const was_server_speaking = speaking;
+                    // 滚动保留最近 320ms (5120 样本) 开口预卷，确保用户插话第一句的开头音节不丢失
+                    pushRtFifo(rt_fifo, &rt_fifo_head, &rt_fifo_count, samples);
+                    if (rt_fifo_count > 5120) {
+                        const trim = rt_fifo_count - 5120;
+                        rt_fifo_head = (rt_fifo_head + trim) % rt_fifo.len;
+                        rt_fifo_count = 5120;
+                    }
+                    const kws_barge = kws_cnn.isBuiltinReady() and fe.rms > 0.030 and cnn_det.feedPcm(&detector.fe, samples, fe.speech).triggered;
+                    if (fe.barge_in or kws_barge or ptt) {
+                        log.info("Realtime 检测到打断 (voice={}, kws={}, ptt={})，立即停止播音", .{ fe.barge_in, kws_barge, ptt });
                         if (active_resp_id_len > 0) {
                             @memcpy(ignored_resp_id[0..active_resp_id_len], active_resp_id[0..active_resp_id_len]);
                             ignored_resp_id_len = active_resp_id_len;
@@ -924,11 +933,18 @@ fn runSession(
                         snd.abortPlayback();
                         speaking = false;
                         was_active_speaking = false;
+                        frontend.barge_in_streak = 0;
+                        cnn_det.reset();
                         pushMood(.listening);
-                        if (was_server_speaking) {
-                            if (!wsSendText(ws, "{\"type\":\"response.cancel\"}")) return;
-                        }
+                        _ = wsSendText(ws, "{\"type\":\"response.cancel\"}");
                         _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
+                        // 按键或喊唤醒词打断时清空预卷并滴一声提示；直接说新指令插话打断时保留 320ms 预卷无缝送给 ASR！
+                        if (ptt or kws_barge) {
+                            rt_fifo_head = 0;
+                            rt_fifo_count = 0;
+                            snd.triggerBeep();
+                            continue;
+                        }
                     } else {
                         continue;
                     }
