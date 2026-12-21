@@ -517,22 +517,31 @@ function wifiSvg(rssi){
 }
 const lockSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
 
+let lastAps = [];
 async function scanWifi(){
   scan_ico.classList.add('spin'); scan_txt.textContent = '扫描中';
   try{
     let aps;
     if(IS_PREVIEW){ await new Promise(r=>setTimeout(r,450)); aps = mockAps; }
     else { aps = (await (await fetch('/api/wifi/scan')).json()).aps || []; }
+    lastAps = aps;
     wifi_list.innerHTML = aps.length
-      ? aps.map(a => {
+      ? aps.map((a, i) => {
           const isCur = cur.ssid && cur.ssid === a.ssid && cur.wifi === 'connected';
-          return `<div class="row tap" onclick="pickWifi(${JSON.stringify(a.ssid)},${a.open})">`
-            + `<div class="row-l"><div class="row-title">${a.ssid}</div>${isCur?'<div class="row-cur">已连接 ✓</div>':''}</div>`
+          const safeSsid = String(a.ssid).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+          return `<div class="row tap" onclick="pickWifiIdx(${i})">`
+            + `<div class="row-l"><div class="row-title">${safeSsid}</div>${isCur?'<div class="row-cur">已连接 ✓</div>':''}</div>`
             + `<div class="row-r">${a.open?'':lockSvg}${wifiSvg(a.rssi)}</div></div>`;
         }).join('')
       : '<div style="text-align:center;padding:24px 0;color:var(--sub);font-size:13.5px">未发现 Wi-Fi</div>';
   }catch(e){ tip('扫描失败'); }
   scan_ico.classList.remove('spin'); scan_txt.textContent = '刷新';
+}
+
+function pickWifiIdx(i){
+  const a = lastAps[i];
+  if(!a) return;
+  pickWifi(a.ssid, !!a.open);
 }
 
 function pickWifi(ssid, isOpen){
