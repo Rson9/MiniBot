@@ -294,7 +294,7 @@ fn runWakeEnrollLoop(
 }
 
 inline fn hasAnyWakeWord() bool {
-    return config.wakeTemplateCount() > 0 or kws_cnn.model.is_trained;
+    return config.wakeTemplateCount() > 0 or kws_cnn.isBuiltinReady();
 }
 
 /// 未联网时的离线唤醒词实时监听（喊出唤醒词即滴一声并切开心表情，方便离线验收）
@@ -348,11 +348,11 @@ fn runOfflineWakeMonitor(
                     detector.resetUtterance();
                 }
             }
-        } else if (kws_cnn.model.is_trained) {
+        } else if (kws_cnn.isBuiltinReady()) {
             const c = cnn_det.feedPcm(&detector.fe, samples);
             if (c.triggered) {
                 const score_milli: u32 = @intFromFloat(@max(0.0, c.score * 1000.0));
-                log.info("内置唤醒词 {s} 命中！(score={d}/1000)", .{ kws_cnn.model.wake_word_name, score_milli });
+                log.info("内置唤醒词 {s} 命中！(score={d}/1000)", .{ kws_cnn.builtinName(), score_milli });
                 snd.triggerBeep();
                 pushMood(.happy);
                 idf.rtos.Task.delayMs(500);
@@ -550,7 +550,7 @@ fn runSession(
                         }
                     }
                 }
-            } else if (kws_cnn.model.is_trained) {
+            } else if (kws_cnn.isBuiltinReady()) {
                 const c = cnn_det.feedPcm(&detector.fe, samples);
                 if (c.triggered) {
                     awake = true;
@@ -558,7 +558,7 @@ fn runSession(
                     snd.triggerBeep();
                     pushMood(.listening);
                     const score_milli: u32 = @intFromFloat(@max(0.0, c.score * 1000.0));
-                    log.info("内置唤醒词 {s} 命中 (score={d}/1000)，进入语音对话！", .{ kws_cnn.model.wake_word_name, score_milli });
+                    log.info("内置唤醒词 {s} 命中 (score={d}/1000)，进入语音对话！", .{ kws_cnn.builtinName(), score_milli });
                 }
             }
             continue;

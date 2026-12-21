@@ -483,7 +483,7 @@ fn buildStatusJson(out: []u8) []const u8 {
         if (voice.isConnected()) "true" else "false",
         config.wakeTemplateCount(),
         voice.getEnrollStep(),
-        if (kws_cnn.model.is_trained) "true" else "false",
+        if (kws_cnn.isBuiltinReady()) "true" else "false",
     });
 
     for (0..config.max_ir_slots) |i| {
