@@ -919,12 +919,20 @@ fn playRawPcmBytes(bytes: []const u8) void {
     snd.playPcmScaled(ptr[0..sample_count], config.settings.volume) catch {};
 }
 
+/// esp_transport_ws_send_raw 会原地对发送缓冲做 XOR Masking，绝不能直接传 Flash .rodata 常量切片！
+/// 统一拷贝到可写 RAM 缓冲再发送，彻底杜绝 Dbus write to cache rejected 崩溃。
+var ws_tx_scratch: [4608]u8 = undefined;
+
 fn wsSendText(ws: TransportHandle, data: []const u8) bool {
-    return esp_transport_ws_send_raw(ws, WS_OPCODE_TEXT | WS_OPCODE_FIN, data.ptr, @intCast(data.len), 2000) >= 0;
+    if (data.len > ws_tx_scratch.len) return false;
+    @memcpy(ws_tx_scratch[0..data.len], data);
+    return esp_transport_ws_send_raw(ws, WS_OPCODE_TEXT | WS_OPCODE_FIN, &ws_tx_scratch, @intCast(data.len), 2000) >= 0;
 }
 
 fn wsSendBinary(ws: TransportHandle, data: []const u8) bool {
-    return esp_transport_ws_send_raw(ws, WS_OPCODE_BINARY | WS_OPCODE_FIN, data.ptr, @intCast(data.len), 2000) >= 0;
+    if (data.len > ws_tx_scratch.len) return false;
+    @memcpy(ws_tx_scratch[0..data.len], data);
+    return esp_transport_ws_send_raw(ws, WS_OPCODE_BINARY | WS_OPCODE_FIN, &ws_tx_scratch, @intCast(data.len), 2000) >= 0;
 }
 
 /// 累积满标准 60ms (960 样本) 后编码为单帧 Opus 二进制包发送，兼容所有小智/EchoMe 服务端
