@@ -103,7 +103,8 @@ fn pushMood(m: pet_face.Mood) void {
 pub fn start(snd: *audio.Audio, ir_dev: *const ir.IrTransceiver) !void {
     g_audio = snd;
     g_ir = ir_dev;
-    _ = try idf.rtos.Task.create(voiceTask, "zig_voice", 24576, null, 4);
+    // 音频 DSP + KWS + Opus 放后台较低优先级 (2)，绝不抢占 Wi-Fi / DHCP / HTTP Web 控制台
+    _ = try idf.rtos.Task.create(voiceTask, "zig_voice", 24576, null, 2);
     log.info("语音客户端任务已启动 (支持小智协议 & OpenAI Realtime)", .{});
 }
 
@@ -211,9 +212,10 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
             continue;
         }
 
-        // 2. 未联网或未配置服务端时：若已录制自定义词或存在内置 MiniBot 权重，本地继续运行离线唤醒监听
+        // 2. 配网热点模式下暂停离线唤醒监听（避免播提示音拉低供电/干扰手机连热点）；
+        //    非配网且未配置服务端时，本地运行离线唤醒自测
         if (wifi.getState() != .connected or config.settings.serverUrl().len == 0) {
-            if (hasAnyWakeWord()) {
+            if (!wifi.isApActive() and hasAnyWakeWord()) {
                 runOfflineWakeMonitor(frontend, detector, cnn_det, pcm_in, ref_in);
             } else {
                 idf.rtos.Task.delayMs(200);
@@ -326,7 +328,7 @@ fn runOfflineWakeMonitor(
     var in_speech = false;
     var silence_cnt: u32 = 0;
 
-    while (getEnrollStep() < 0 and hasAnyWakeWord()) {
+    while (getEnrollStep() < 0 and !wifi.isApActive() and hasAnyWakeWord()) {
         if (wifi.getState() == .connected and config.settings.serverUrl().len > 0) return;
 
         const n = snd.readMicPcm16Timeout(pcm_in, 40) catch 0;
@@ -367,7 +369,9 @@ fn runOfflineWakeMonitor(
                 log.info("内置唤醒词 {s} 命中！(score={d}/1000)", .{ kws_cnn.builtinName(), score_milli });
                 snd.triggerBeep();
                 pushMood(.happy);
-                idf.rtos.Task.delayMs(500);
+                // 冷却 1.5 秒并清空滑窗，避免自身提示音回灌再次触发
+                idf.rtos.Task.delayMs(1500);
+                cnn_det.reset();
             }
         }
     }
