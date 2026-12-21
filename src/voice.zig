@@ -361,7 +361,7 @@ fn runOfflineWakeMonitor(
                 }
             }
         } else if (kws_cnn.isBuiltinReady()) {
-            const c = cnn_det.feedPcm(&detector.fe, samples);
+            const c = cnn_det.feedPcm(&detector.fe, samples, fe.speech);
             if (c.triggered) {
                 const score_milli: u32 = @intFromFloat(@max(0.0, c.score * 1000.0));
                 log.info("内置唤醒词 {s} 命中！(score={d}/1000)", .{ kws_cnn.builtinName(), score_milli });
@@ -575,7 +575,7 @@ fn runSession(
                     }
                 }
             } else if (kws_cnn.isBuiltinReady()) {
-                const c = cnn_det.feedPcm(&detector.fe, samples);
+                const c = cnn_det.feedPcm(&detector.fe, samples, fe.speech);
                 if (c.triggered) {
                     awake = true;
                     awake_idle_frames = 0;

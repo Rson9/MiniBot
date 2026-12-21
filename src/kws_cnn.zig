@@ -93,6 +93,8 @@ pub const DetectResult = struct {
 pub const CnnWakeDetector = struct {
     /// 环形 MFCC 历史帧（保存最近 1.0 秒的原始 12 维 MFCC）
     ring: [win_frames][mfcc_dim]f32 = @splat(@splat(0)),
+    /// 对应每帧是否为 VAD 判定的人声（防止安静底噪经 L2 归一化后误触发）
+    speech_ring: [win_frames]u8 = @splat(0),
     write_pos: usize = 0,
     filled: usize = 0,
     since_infer: usize = 0,
@@ -108,15 +110,17 @@ pub const CnnWakeDetector = struct {
         self.since_infer = 0;
         self.hit_streak = 0;
         self.pcm_fill = 0;
+        @memset(&self.speech_ring, 0);
     }
 
-    /// 喂入麦克风 PCM（16kHz mono i16），每满 100ms (5 帧) 推理一次，返回是否唤醒及当前置信度
+    /// 喂入麦克风 PCM（16kHz mono i16）与 VAD 人声标志，每满 100ms (5 帧) 推理一次
     pub fn feedPcm(
         self: *CnnWakeDetector,
         fe: *const kws.FeatureExtractor,
         samples: []const i16,
+        is_speech: bool,
     ) DetectResult {
-        return self.feedPcmWithModel(fe, builtin_model, samples);
+        return self.feedPcmWithModel(fe, builtin_model, samples, is_speech);
     }
 
     pub fn feedPcmWithModel(
@@ -124,6 +128,7 @@ pub const CnnWakeDetector = struct {
         fe: *const kws.FeatureExtractor,
         m: *const KwsModelBlob,
         samples: []const i16,
+        is_speech: bool,
     ) DetectResult {
         if (!m.isValid()) return .{ .triggered = false, .score = 0.0 };
 
@@ -140,6 +145,7 @@ pub const CnnWakeDetector = struct {
 
             if (self.pcm_fill == kws.fft_size) {
                 fe.computeFrame(&self.pcm_ring, &self.ring[self.write_pos]);
+                self.speech_ring[self.write_pos] = if (is_speech) 1 else 0;
                 self.write_pos = (self.write_pos + 1) % win_frames;
                 if (self.filled < win_frames) self.filled += 1;
                 self.since_infer += 1;
@@ -151,6 +157,13 @@ pub const CnnWakeDetector = struct {
 
                 if (self.filled >= win_frames and self.since_infer >= stride_frames) {
                     self.since_infer = 0;
+                    // 门控：1.0s 窗口内至少包含 12 帧 (~240ms) VAD 人声才跑 CNN，彻底杜绝安静底噪误唤醒
+                    var speech_frames: usize = 0;
+                    for (self.speech_ring) |s| speech_frames += s;
+                    if (speech_frames < 12) {
+                        self.hit_streak = 0;
+                        continue;
+                    }
                     const prob = self.inferCurrentWindow(m);
                     if (prob > last_score) last_score = prob;
                     if (prob >= m.threshold) {
