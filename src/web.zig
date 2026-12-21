@@ -95,6 +95,29 @@ var learn_req_name: [24]u8 = @splat(0);
 var learn_req_name_len: usize = 0;
 var learning_active_slot: i8 = -1;
 var uptime_seconds: u32 = 0;
+var last_reset_reason: i32 = 0;
+
+pub fn setResetReason(r: i32) void {
+    @atomicStore(i32, &last_reset_reason, r, .release);
+}
+
+pub fn resetReasonName(r: i32) []const u8 {
+    return switch (r) {
+        sys.ESP_RST_POWERON => "poweron",
+        sys.ESP_RST_EXT => "ext_pin",
+        sys.ESP_RST_SW => "software",
+        sys.ESP_RST_PANIC => "panic",
+        sys.ESP_RST_INT_WDT => "int_wdt",
+        sys.ESP_RST_TASK_WDT => "task_wdt",
+        sys.ESP_RST_WDT => "other_wdt",
+        sys.ESP_RST_DEEPSLEEP => "deepsleep",
+        sys.ESP_RST_BROWNOUT => "brownout",
+        sys.ESP_RST_USB => "usb",
+        sys.ESP_RST_PWR_GLITCH => "pwr_glitch",
+        sys.ESP_RST_CPU_LOCKUP => "cpu_lockup",
+        else => "unknown",
+    };
+}
 
 pub fn setCurrentMood(m: pet_face.Mood) void {
     @atomicStore(u8, &current_mood_raw, @intFromEnum(m), .release);
@@ -501,9 +524,10 @@ fn buildStatusJson(out: []u8) []const u8 {
     const mood_enum = std.enums.fromInt(pet_face.Mood, @atomicLoad(u8, &current_mood_raw, .acquire)) orelse .idle;
     const heap_kb = sys.esp_get_free_heap_size() / 1024;
     const up_s = @atomicLoad(u32, &uptime_seconds, .acquire);
+    const rst_r = @atomicLoad(i32, &last_reset_reason, .acquire);
     const learn_slot = @atomicLoad(i8, &learning_active_slot, .acquire);
 
-    appendFmt(out, &pos, "{{\"wifi\":\"{s}\",\"ssid\":\"", .{@tagName(wifi.getState())});
+    appendFmt(out, &pos, "{{\"wifi\":\"{s}\",\"reset\":\"{s}\",\"ssid\":\"", .{ @tagName(wifi.getState()), resetReasonName(rst_r) });
     appendJsonEscaped(out, &pos, wifi.getCurrentSsid());
     appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"ap\":{s},\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"realtime_mode\":{d},\"server_url\":\"", .{
         wifi.getIpStr(),

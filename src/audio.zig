@@ -232,12 +232,12 @@ pub const Audio = struct {
 
     /// 开机双音提示音（启动时尚未开启后台播放线程，直接同步写 I2S）
     pub fn playStartupChime(self: *Audio) !void {
-        try self.playToneDirect(587.33, 140, 10000); // D5
-        try self.playToneDirect(880.00, 200, 10000); // A5
+        try self.playToneDirect(587.33, 130, 7200); // D5
+        try self.playToneDirect(880.00, 180, 7200); // A5
     }
 
     pub fn playBeep(self: *Audio) !void {
-        try self.playToneDirect(784.00, 55, 9000); // G5
+        try self.playToneDirect(784.00, 55, 6800); // G5
     }
 
     /// 异步触发一次交互提示音（零阻塞）
@@ -403,13 +403,25 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
         if (ui_vol == 0) {
             @memset(chunk[0..n], 0);
         } else {
-            // MAX98357A 默认硬件增益 +9dB (2.82x) / +12dB (3.98x)，输入超过 ±11620 (-9dBFS) 即撞满 3.3V 轨削波失真并拉垮 LDO；
-            // 将 UI 0..100% 精准线性映射到 0..36% 不削波满摆幅区间并加 ±11500 软限幅，满音量也清晰洪亮且永不掉电复位！
-            const hw_scale: i32 = @max(1, @divTrunc(ui_vol * 36, 100));
+            // MAX98357A (+12dB = 3.98x 增益) 在 ±8230 (-12dBFS) 即达 3.3V 满摆幅；超过该值会削波成方波使电流翻倍，
+            // 若恰逢 Wi-Fi 2.4GHz 射频发包 (~380mA) 极易瞬间拉低 3.3V LDO 触发 ESP32-S3 Level-7 (2.80V) 掉电复位 (Brownout)。
+            // 将 UI 0..100% 精准映射至 0..26% 线性不削波满摆幅区间，并加 ±8000 峰值保护 + 单帧 RMS 能量限幅，兼顾洪亮清晰与供电绝对稳健！
+            const hw_scale: i32 = @max(1, @divTrunc(ui_vol * 26, 100));
+            var sq_sum: u64 = 0;
             for (0..n) |i| {
                 const s: i32 = ring[(r +% i) & play_ring_mask];
-                const scaled = std.math.clamp(@divTrunc(s * hw_scale, 100), -11500, 11500);
+                const scaled = std.math.clamp(@divTrunc(s * hw_scale, 100), -8000, 8000);
                 chunk[i] = @intCast(scaled);
+                sq_sum += @intCast(scaled * scaled);
+            }
+            // 若 20ms 帧持续高能量喊叫 (RMS > 4200)，平滑压低该帧包络防止 LDO 持续大电流跌落
+            const max_sq_budget: u64 = @as(u64, n) * (4200 * 4200);
+            if (sq_sum > max_sq_budget) {
+                const rms_f = @sqrt(@as(f32, @floatFromInt(sq_sum)) / @as(f32, @floatFromInt(n)));
+                const atten: i32 = @intFromFloat(@min(256.0, (4200.0 / rms_f) * 256.0));
+                for (0..n) |i| {
+                    chunk[i] = @intCast(@divTrunc(@as(i32, chunk[i]) * atten, 256));
+                }
             }
         }
         r +%= n;

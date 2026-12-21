@@ -727,8 +727,11 @@ fn runSession(
         const ptt = ptt_pending;
         ptt_pending = false;
 
-        // 待机期间每 ~20 秒发一次 WS PING 保活，防止 EchoMe 60 秒读超时断连
+        // 待机期间每 ~20 秒发一次 WS PING 保活，防止 EchoMe 60 秒读超时断连；每 16 帧主动让出 1ms 确保 Core 1 IDLE1 喂狗零饥饿
         ping_frames += 1;
+        if ((ping_frames & 15) == 0) {
+            idf.rtos.Task.delayMs(1);
+        }
         if (ping_frames >= 1000) {
             ping_frames = 0;
             _ = esp_transport_ws_send_raw(ws, WS_OPCODE_PING | WS_OPCODE_FIN, &ws_tx_scratch, 0, 1000);

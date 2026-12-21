@@ -28,7 +28,9 @@ fn appMain() callconv(.c) void {
 }
 
 fn run() !void {
-    log.info("=== MiniBot 启动 ===", .{});
+    const rst = sys.esp_reset_reason();
+    web.setResetReason(@intCast(rst));
+    log.info("=== MiniBot 启动 (reset={s}/{d}) ===", .{ web.resetReasonName(@intCast(rst)), rst });
     log.info("Zig {s} | CPU: {s}", .{ @as([]const u8, builtin.zig_version_string), builtin.cpu.model.name });
 
     // 1. 初始化 NVS 并加载持久化配置 (蓝牙/亮度/音量/AI/红外码本)
