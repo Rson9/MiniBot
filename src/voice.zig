@@ -916,14 +916,14 @@ fn runSession(
                     opus_acc_fill = 0;
                     thinking = false;
                     thinking_frames = 0;
-                    // 滚动保留最近 320ms (5120 样本) 开口预卷，确保用户插话第一句的开头音节不丢失
+                    // 仅滚动保留最近 120ms (1920 样本，恰好覆盖确认插话的近端起音帧，不夹带更早的喇叭自身残音)
                     pushRtFifo(rt_fifo, &rt_fifo_head, &rt_fifo_count, samples);
-                    if (rt_fifo_count > 5120) {
-                        const trim = rt_fifo_count - 5120;
+                    if (rt_fifo_count > 1920) {
+                        const trim = rt_fifo_count - 1920;
                         rt_fifo_head = (rt_fifo_head + trim) % rt_fifo.len;
-                        rt_fifo_count = 5120;
+                        rt_fifo_count = 1920;
                     }
-                    const kws_barge = kws_cnn.isBuiltinReady() and fe.rms > 0.030 and cnn_det.feedPcm(&detector.fe, samples, fe.speech).triggered;
+                    const kws_barge = kws_cnn.isBuiltinReady() and fe.rms > 0.055 and cnn_det.feedPcm(&detector.fe, samples, fe.speech).triggered;
                     if (fe.barge_in or kws_barge or ptt) {
                         log.info("Realtime 检测到打断 (voice={}, kws={}, ptt={})，立即停止播音", .{ fe.barge_in, kws_barge, ptt });
                         if (active_resp_id_len > 0) {
