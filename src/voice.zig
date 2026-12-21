@@ -495,6 +495,8 @@ fn runSession(
     var rt_audio_ready = false;
     var rt_audio_opening = false;
     var rt_open_wait_frames: u32 = 0;
+    var rt_retry_cooldown: u32 = 0;
+    var rt_fail_streak: u8 = 0;
     var rt_fifo_head: usize = 0;
     var rt_fifo_count: usize = 0;
     var active_resp_id: [96]u8 = @splat(0);
@@ -677,6 +679,8 @@ fn runSession(
                                 &rx_audio_chunks,
                                 &rt_audio_ready,
                                 &rt_audio_opening,
+                                &rt_retry_cooldown,
+                                &rt_fail_streak,
                                 &awake,
                                 &active_resp_id,
                                 &active_resp_id_len,
@@ -932,9 +936,13 @@ fn runSession(
                 // 若因长会话结束或切换刚唤醒尚未激活音频模态，立即发起 session.update 并在后台等待 session.updated
                 if (!rt_audio_ready) {
                     if (!rt_audio_opening) {
-                        if (!sendRealtimeAudioUpdate(ws, rt_mode, is_openai_official)) return;
-                        rt_audio_opening = true;
-                        rt_open_wait_frames = 0;
+                        if (rt_retry_cooldown > 0) {
+                            rt_retry_cooldown -= 1;
+                        } else {
+                            if (!sendRealtimeAudioUpdate(ws, rt_mode, is_openai_official)) return;
+                            rt_audio_opening = true;
+                            rt_open_wait_frames = 0;
+                        }
                     } else {
                         rt_open_wait_frames += 1;
                         if (rt_open_wait_frames >= 1250) { // 25s 握手超时重连
@@ -1031,9 +1039,10 @@ fn sendRealtimeAudioUpdate(ws: TransportHandle, rt_mode: config.RealtimeMode, is
             ws,
             "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"" ++ realtime_instructions ++ "\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"},\"tools\":" ++ tools.realtime_tools_json ++ ",\"tool_choice\":\"auto\",\"metadata\":{\"voice_mode\":\"pipeline\"}}}",
         ),
+        // 注意：MOSS-Live 公开接口支持 tools 数组，但传 tool_choice:"auto" 会报错 invalid_public_request；省略 tool_choice 即可兼容全部引擎并默认自动调用工具！
         .realtime => wsSendText(
             ws,
-            "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"" ++ realtime_instructions ++ "\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"},\"tools\":" ++ tools.realtime_tools_json ++ ",\"tool_choice\":\"auto\",\"metadata\":{\"voice_mode\":\"realtime\"}}}",
+            "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"" ++ realtime_instructions ++ "\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"},\"tools\":" ++ tools.realtime_tools_json ++ ",\"metadata\":{\"voice_mode\":\"realtime\"}}}",
         ),
     };
 }
@@ -1151,6 +1160,8 @@ fn handleRealtimeJson(
     rx_audio_chunks: *u32,
     rt_audio_ready: *bool,
     rt_audio_opening: *bool,
+    rt_retry_cooldown: *u32,
+    rt_fail_streak: *u8,
     awake: *bool,
     active_resp_id: *[96]u8,
     active_resp_id_len: *usize,
@@ -1163,6 +1174,8 @@ fn handleRealtimeJson(
         rt_audio_opening.* = false;
         rt_audio_ready.* = has_audio;
         if (has_audio) {
+            rt_fail_streak.* = 0;
+            rt_retry_cooldown.* = 0;
             log.info("Realtime 语音会话已就绪 (mode={s})", .{@tagName(rt_mode)});
         } else {
             log.info("Realtime 已切至纯文本待机保活", .{});
@@ -1298,12 +1311,23 @@ fn handleRealtimeJson(
         if (std.mem.eql(u8, code, "voice_conflict") or std.mem.eql(u8, code, "voice_unavailable")) {
             rt_audio_ready.* = false;
             rt_audio_opening.* = false;
+            rt_fail_streak.* +|= 1;
+            if (rt_fail_streak.* >= 2 and hasAnyWakeWord()) {
+                rt_fail_streak.* = 0;
+                awake.* = false;
+                pushMood(.idle);
+            } else {
+                rt_retry_cooldown.* = 150; // 3s 退避防紧循环重连轰炸上游
+            }
         } else if (std.mem.eql(u8, code, "voice_busy")) {
             rt_audio_ready.* = false;
             rt_audio_opening.* = false;
+            rt_fail_streak.* = 0;
             if (hasAnyWakeWord()) {
                 awake.* = false;
                 pushMood(.idle);
+            } else {
+                rt_retry_cooldown.* = 250;
             }
         }
         if (thinking.*) pushMood(if (awake.*) .listening else .idle);

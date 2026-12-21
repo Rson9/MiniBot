@@ -355,6 +355,12 @@ fn handleHttpClient(fd: c_int, buf: []u8) void {
             return;
         }
 
+        if (std.mem.eql(u8, path, "/api/ptt")) {
+            voice.toggleListen();
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
         if (std.mem.eql(u8, path, "/api/ir/learn")) {
             var s_buf: [8]u8 = undefined;
             var n_buf: [32]u8 = undefined;
