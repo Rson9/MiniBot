@@ -13,6 +13,7 @@ const sys = idf.sys;
 const wifi = @import("wifi.zig");
 const ble = @import("ble.zig");
 const voice = @import("voice.zig");
+const kws_cnn = @import("kws_cnn.zig");
 const config = @import("config.zig");
 const pet_face = @import("pet_face.zig");
 
@@ -477,11 +478,12 @@ fn buildStatusJson(out: []u8) []const u8 {
         @intFromEnum(config.settings.server_proto),
     });
     appendJsonEscaped(out, &pos, config.settings.serverUrl());
-    appendFmt(out, &pos, "\",\"server_has_token\":{s},\"voice_connected\":{s},\"wake_count\":{d},\"wake_enrolling\":{d},\"ir_slots\":[", .{
+    appendFmt(out, &pos, "\",\"server_has_token\":{s},\"voice_connected\":{s},\"wake_count\":{d},\"wake_enrolling\":{d},\"wake_builtin\":{s},\"ir_slots\":[", .{
         if (config.settings.server_token_len > 0) "true" else "false",
         if (voice.isConnected()) "true" else "false",
         config.wakeTemplateCount(),
         voice.getEnrollStep(),
+        if (kws_cnn.model.is_trained) "true" else "false",
     });
 
     for (0..config.max_ir_slots) |i| {

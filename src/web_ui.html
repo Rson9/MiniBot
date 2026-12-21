@@ -659,6 +659,10 @@ async function refresh(){
       wake_sub.textContent = '已录制 (' + wCnt + '/3)';
       wake_sub.style.color = 'var(--green)';
       wake_btns.innerHTML = '<button class="btn sm sec" onclick="startWakeEnroll()">重录</button><button class="btn sm danger" onclick="clearWake()">清除</button>';
+    } else if(d.wake_builtin){
+      wake_sub.textContent = '默认 (MiniBot)';
+      wake_sub.style.color = 'var(--green)';
+      wake_btns.innerHTML = '<button class="btn sm sec" onclick="startWakeEnroll()">自定义</button>';
     } else {
       wake_sub.textContent = '未设置';
       wake_sub.style.color = '';

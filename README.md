@@ -41,6 +41,8 @@
 │   ├── audio.zig       # I2S 双总线录音/播音 + 异步提示音 + AEC 参考通道
 │   ├── dsp.zig         # 纯 Zig 声学前端 (HPF 去直流 / NLMS 回声消除 / 双讲打断 / 自适应降噪 VAD)
 │   ├── kws.zig         # 纯 Zig 离线自定义唤醒词引擎 (512-FFT MFCC + 带宽约束余弦 DTW)
+│   ├── kws_cnn.zig     # 纯 Zig 内置唤醒词 1D DS-CNN 推理引擎 (<1.5ms)
+│   ├── kws_model_minibot.zig # 内置唤醒词 "MiniBot" int8 量化权重数据 (~4KB)
 │   ├── ir.zig          # 红外收发与主流空调/电视/风扇协议库
 │   ├── wifi.zig        # Wi-Fi STA / SoftAP 配网与周边扫描
 │   ├── ble.zig         # NimBLE 蓝牙 GATT 服务
