@@ -479,6 +479,7 @@ fn runSession(
     // 若已录制自定义唤醒词或内置了 MiniBot 权重，默认离线待机（不传音频省流量）；喊出唤醒词或按 BOOT 键后唤醒进入对话
     var awake = !hasAnyWakeWord();
     var awake_idle_frames: u32 = 0;
+    var ping_frames: u32 = 0;
     var wake_in_speech = false;
     var wake_sil: u32 = 0;
     var opus_acc_fill: usize = 0;
@@ -539,18 +540,24 @@ fn runSession(
             }
         }
 
-        // 2. 采集麦克风 -> 纯 Zig DSP 前端 (HPF + NLMS AEC 回声消除 + 自适应降噪 VAD) -> 上行
-        // 播音期间用 20ms 小块 (320 样本) 采麦，避免阻塞 60ms 导致喇叭 DMA 欠载卡顿
+        // 2. 统一以 20ms (320 样本) 步长采麦 -> 纯 Zig DSP 前端 -> 唤醒 / 上行
+        //    20ms 既是 MFCC 帧步长、又能兼顾低延迟播音排空且不饿死喇叭 DMA
         const snd = g_audio orelse continue;
-        const mic_slice = if (speaking) pcm_in[0..320] else pcm_in;
-        const samples_read = snd.readMicPcm16Timeout(mic_slice, 15) catch 0;
-        if (samples_read == 0) continue;
+        const ptt = @atomicRmw(bool, &g_ptt_toggle, .Xchg, false, .acq_rel);
+        const samples_read = snd.readMicPcm16Timeout(pcm_in[0..320], 35) catch 0;
+        if (samples_read == 0 and !ptt) continue;
+
+        // 待机期间每 ~20 秒发一次 WS PING 保活，防止 EchoMe 60 秒读超时断连
+        ping_frames += 1;
+        if (ping_frames >= 800) {
+            ping_frames = 0;
+            _ = esp_transport_ws_send_raw(ws, WS_OPCODE_PING | WS_OPCODE_FIN, &ws_tx_scratch, 0, 1000);
+        }
 
         const samples = pcm_in[0..samples_read];
         const ref_samples = ref_in[0..samples_read];
-        _ = snd.popSpeakerRef(ref_samples);
+        if (samples_read > 0) _ = snd.popSpeakerRef(ref_samples);
         const fe = frontend.process(samples, ref_samples);
-        const ptt = @atomicRmw(bool, &g_ptt_toggle, .Xchg, false, .acq_rel);
 
         // 离线唤醒词门控：存在自定义词或内置 MiniBot 权重且处于待机态时，本地匹配，不上传任何音频
         if (!awake and hasAnyWakeWord()) {
@@ -598,13 +605,13 @@ fn runSession(
             continue;
         }
 
-        // 唤醒状态下若超过 ~20 秒无对话活动，自动回离线待机省流量
+        // 唤醒状态下若超过 ~20 秒无对话活动，自动回离线待机省流量 (20ms/帧 * 1000 = 20s)
         if (hasAnyWakeWord()) {
             if (fe.speech or speaking or listening) {
                 awake_idle_frames = 0;
             } else {
                 awake_idle_frames += 1;
-                if (awake_idle_frames >= 350) {
+                if (awake_idle_frames >= 1000) {
                     awake = false;
                     pushMood(.idle);
                     log.info("空闲超时，已退回离线唤醒词待机", .{});
@@ -660,7 +667,7 @@ fn runSession(
                     } else {
                         silence_frames = 0;
                     }
-                    if (ptt or silence_frames >= 16) {
+                    if (ptt or silence_frames >= 45) {
                         listening = false;
                         opus_acc_fill = 0;
                         pushMood(.thinking);

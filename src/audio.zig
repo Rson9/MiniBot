@@ -215,22 +215,23 @@ pub const Audio = struct {
         }
     }
 
-    /// 从 ICS-43434 读取原始 32-bit 采样并转为 16-bit PCM（带超时 ms）
+    /// 从 ICS-43434 读取原始 32-bit 采样并转为 16-bit PCM（带超时 ms，保留已读部分不丢帧）
     pub fn readMicPcm16Timeout(self: *Audio, out: []i16, timeout_ms: u32) !usize {
         var raw: [256]i32 = undefined;
         var total: usize = 0;
         while (total < out.len) {
             const n: usize = @min(out.len - total, raw.len);
             var bytes_read: usize = 0;
-            try idf.i2s.channelRead(self.rx_chan, &raw, n * @sizeOf(i32), &bytes_read, timeout_ms);
+            const ok = if (idf.i2s.channelRead(self.rx_chan, &raw, n * @sizeOf(i32), &bytes_read, timeout_ms)) |_| true else |_| false;
             const count = bytes_read / @sizeOf(i32);
-            if (count == 0) break;
-            for (0..count) |i| {
-                // ICS-43434 24-bit 左对齐在 32-bit 中，右移 14 位获得舒适音量
-                out[total + i] = @intCast(std.math.clamp(raw[i] >> 14, std.math.minInt(i16), std.math.maxInt(i16)));
+            if (count > 0) {
+                for (0..count) |i| {
+                    // ICS-43434 24-bit 左对齐在 32-bit 中，右移 14 位获得舒适音量
+                    out[total + i] = @intCast(std.math.clamp(raw[i] >> 14, std.math.minInt(i16), std.math.maxInt(i16)));
+                }
+                total += count;
             }
-            total += count;
-            if (count < n) break;
+            if (!ok or count < n) break;
         }
         return total;
     }
