@@ -9,12 +9,14 @@ const std = @import("std");
 const idf = @import("esp_idf");
 const sys = idf.sys;
 const ir = @import("ir.zig");
+const kws = @import("kws.zig");
 
 const log = std.log.scoped(.cfg);
 
 const ns_cfg = "pet_cfg";
 const ns_ir = "ir_slots";
 const ns_dev = "ir_devs";
+const ns_wake = "wake_cfg";
 
 pub const max_ir_slots = 8;
 pub const max_ir_devices = 8;
@@ -72,6 +74,15 @@ pub const IrDevice = extern struct {
 pub var settings: Settings = .{};
 pub var ir_slots: [max_ir_slots]IrSlot = @splat(.{});
 pub var ir_devices: [max_ir_devices]IrDevice = @splat(.{});
+pub var wake_templates: [kws.max_templates]kws.WakeTemplate = @splat(.{});
+
+pub fn wakeTemplateCount() usize {
+    var cnt: usize = 0;
+    for (&wake_templates) |*t| {
+        if (t.used != 0) cnt += 1;
+    }
+    return cnt;
+}
 
 /// 开机从 NVS 加载全部配置和红外设备
 pub fn loadAll() void {
@@ -116,6 +127,20 @@ pub fn loadAll() void {
             }
         }
         if (dloaded > 0) log.info("已加载 {d} 个红外家电", .{dloaded});
+    }
+
+    var wh: sys.nvs_handle_t = 0;
+    if (sys.nvs_open(ns_wake, sys.NVS_READONLY, &wh) == sys.ESP_OK) {
+        defer sys.nvs_close(wh);
+        var wloaded: usize = 0;
+        for (0..kws.max_templates) |idx| {
+            const key = [2:0]u8{ 'w', @intCast('0' + idx) };
+            var blen: usize = @sizeOf(kws.WakeTemplate);
+            if (sys.nvs_get_blob(wh, &key, &wake_templates[idx], &blen) == sys.ESP_OK and blen == @sizeOf(kws.WakeTemplate)) {
+                if (wake_templates[idx].used != 0) wloaded += 1;
+            }
+        }
+        if (wloaded > 0) log.info("已加载 {d} 条离线自定义唤醒词模板", .{wloaded});
     }
 
     log.info("配置就绪: BLE={s}, 亮度={d}%, 音量={d}%, 协议={s}", .{
@@ -235,6 +260,32 @@ pub fn deleteIrDevice(idx: usize) !void {
     const key = [2:0]u8{ 'd', @intCast('0' + idx) };
     _ = sys.nvs_erase_key(h, &key);
     _ = sys.nvs_commit(h);
+}
+
+/// 保存一条自定义唤醒词模板 (idx: 0..2) 到 NVS
+pub fn saveWakeTemplate(idx: usize, tmpl: kws.WakeTemplate) !void {
+    if (idx >= kws.max_templates) return error.InvalidWakeSlot;
+    wake_templates[idx] = tmpl;
+
+    var h: sys.nvs_handle_t = 0;
+    try idf.err.espCheckError(sys.nvs_open(ns_wake, sys.NVS_READWRITE, &h));
+    defer sys.nvs_close(h);
+    const key = [2:0]u8{ 'w', @intCast('0' + idx) };
+    try idf.err.espCheckError(sys.nvs_set_blob(h, &key, &wake_templates[idx], @sizeOf(kws.WakeTemplate)));
+    try idf.err.espCheckError(sys.nvs_commit(h));
+    log.info("已保存唤醒词模板 #{d} ({d} 帧)", .{ idx + 1, tmpl.frame_count });
+}
+
+/// 清空全部自定义唤醒词模板
+pub fn clearWakeTemplates() void {
+    wake_templates = @splat(.{});
+    var h: sys.nvs_handle_t = 0;
+    if (sys.nvs_open(ns_wake, sys.NVS_READWRITE, &h) == sys.ESP_OK) {
+        defer sys.nvs_close(h);
+        _ = sys.nvs_erase_all(h);
+        _ = sys.nvs_commit(h);
+    }
+    log.info("已清空自定义唤醒词", .{});
 }
 
 /// 清空整个 NVS 分区（恢复出厂设置）
