@@ -69,7 +69,7 @@ var g_ref_ring: dsp.RefRing = .{};
 /// PSRAM 流式播音抖动环形缓冲（131072 样本 = 8.19 秒 @ 16kHz = 256 KB PSRAM）
 const play_ring_cap: usize = 131072;
 const play_ring_mask: usize = play_ring_cap - 1;
-const prebuffer_samples: usize = 2560; // 160ms 预缓冲，吸收云端 TTS 分句间网络抖动
+const prebuffer_samples: usize = 3840; // 240ms 预缓冲，吸收云端 TTS 分句合成抖动
 
 var g_play_buf: ?[]i16 = null;
 var g_play_w: usize = 0;
@@ -293,6 +293,7 @@ var beep_req_seq: u32 = 0;
 fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
     var handled_beep: u32 = 0;
     var streaming = false;
+    var tail_hold_ticks: u8 = 0; // 覆盖 160ms I2S TX DMA 硬件队列排空 + 60ms 腔体余振
     var chunk: [320]i16 = undefined; // 20ms @ 16kHz
 
     while (true) {
@@ -313,6 +314,14 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
             idf.rtos.Task.delayMs(10);
             continue;
         };
+        if (@atomicLoad(bool, &snd.playback_aborted, .acquire)) {
+            streaming = false;
+            tail_hold_ticks = 0;
+            @atomicStore(bool, &g_play_active, false, .release);
+            idf.rtos.Task.delayMs(10);
+            continue;
+        }
+
         const w = @atomicLoad(usize, &g_play_w, .acquire);
         var r = @atomicLoad(usize, &g_play_r, .monotonic);
         const avail = w -% r;
@@ -323,7 +332,11 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
                 streaming = true;
                 @atomicStore(bool, &g_play_active, true, .release);
             } else {
-                @atomicStore(bool, &g_play_active, false, .release);
+                if (tail_hold_ticks > 0) {
+                    tail_hold_ticks -= 1;
+                } else {
+                    @atomicStore(bool, &g_play_active, false, .release);
+                }
                 idf.rtos.Task.delayMs(10);
                 continue;
             }
@@ -331,7 +344,11 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
 
         if (avail == 0) {
             streaming = false;
-            @atomicStore(bool, &g_play_active, false, .release);
+            if (tail_hold_ticks > 0) {
+                tail_hold_ticks -= 1;
+            } else {
+                @atomicStore(bool, &g_play_active, false, .release);
+            }
             idf.rtos.Task.delayMs(10);
             continue;
         }
@@ -350,6 +367,8 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
         @atomicStore(usize, &g_play_r, r, .release);
 
         if (!@atomicLoad(bool, &snd.playback_aborted, .acquire)) {
+            tail_hold_ticks = 22; // 220ms 保持 active_speaking，防止 DMA 尾音回灌麦克风
+            @atomicStore(bool, &g_play_active, true, .release);
             g_ref_ring.push(chunk[0..n]);
             snd.playPcm(chunk[0..n]) catch {};
         }

@@ -54,8 +54,8 @@ pub const RefRing = struct {
             @memset(out, 0);
             return false;
         }
-        // 避免队列积压滞后超过 120ms，自动追赶最新参考
-        const max_lag: usize = 1920;
+        // 保留 I2S TX DMA (160ms) 自然延迟对齐，仅在积压超过 220ms 时追赶
+        const max_lag: usize = 3520;
         if (avail > max_lag) {
             r = w -% out.len;
         }
@@ -102,6 +102,8 @@ pub const AecFilter = struct {
     x_hist: [taps]f32 = @splat(0),
     hist_pos: usize = 0,
     mu: f32 = 0.25,
+    ref_peak_hist: [12]f32 = @splat(0), // 覆盖 240ms (I2S TX DMA 160ms + 腔体声学延迟) 喇叭峰值包络
+    ref_peak_idx: u8 = 0,
 
     /// 处理单帧：in_out 为麦克风输入（原地输出回声消除后的干净信号），ref 为喇叭参考
     /// 返回: .{ far_active, barge_in }
@@ -118,17 +120,35 @@ pub const AecFilter = struct {
         const nf: f32 = @floatFromInt(n);
         const ref_rms = @sqrt(ref_pow_sum / nf);
         const mic_rms = @sqrt(mic_pow_sum / nf);
-        const far_active = ref_rms > 0.008;
 
-        // 远端完全静音时直接旁路，零开销
+        self.ref_peak_hist[self.ref_peak_idx] = ref_rms;
+        self.ref_peak_idx = (self.ref_peak_idx + 1) % @as(u8, @intCast(self.ref_peak_hist.len));
+        var recent_ref_peak: f32 = ref_rms;
+        for (self.ref_peak_hist) |p| {
+            if (p > recent_ref_peak) recent_ref_peak = p;
+        }
+
+        const ref_now_active = ref_rms > 0.008;
+        const far_active = ref_now_active or (recent_ref_peak > 0.012);
+
+        // 远端完全静音（含 DMA 尾音已排空）时直接旁路，零开销
         if (!far_active) {
             return .{ .far_active = false, .barge_in = false };
         }
 
+        // 近端大声插话判定：必须明显高于近 240ms 喇叭峰值包络与近场人声绝对门限，杜绝二合一麦放模块自打断
+        const prelim_double_talk = mic_rms > @max(recent_ref_peak * 2.2, 0.16);
+        if (!ref_now_active) {
+            if (!prelim_double_talk) {
+                for (0..n) |i| {
+                    in_out[i] *= 0.16;
+                }
+            }
+            return .{ .far_active = true, .barge_in = prelim_double_talk };
+        }
+
         // 先跑一轮自适应滤波得到残差，并统计残差能量判断是否发生双讲（用户插话）
         var err_pow_sum: f32 = 0;
-        // 粗判近端大声插话（Geigel DTD 近似：麦克风显著强于参考或残差大幅跃升）
-        const prelim_double_talk = mic_rms > ref_rms * 1.45 and mic_rms > 0.04;
 
         for (0..n) |i| {
             self.x_hist[self.hist_pos] = ref[i];
@@ -161,8 +181,8 @@ pub const AecFilter = struct {
         }
 
         const err_rms = @sqrt(err_pow_sum / nf);
-        // 双讲打断判定：消除回声后的残差仍明显高于门限，说明近端确实有人在开口插话
-        const barge_in = (err_rms > 0.032 and err_rms > ref_rms * 0.45) or prelim_double_talk;
+        // 双讲打断判定：消除回声后的残差仍明显高于近 240ms 喇叭峰值包络与近场门限
+        const barge_in = (err_rms > 0.16 and err_rms > recent_ref_peak * 1.8) or prelim_double_talk;
 
         // 单讲播音期间（无用户插话），对微弱残余回声做平滑压制 (-16 dB)
         if (!barge_in) {
@@ -244,11 +264,11 @@ pub const AudioFrontEnd = struct {
         const speech = raw_speech or (self.speech_hangover > 0);
 
         if (aec_res.far_active and aec_res.barge_in) {
-            if (self.barge_in_streak < 10) self.barge_in_streak += 1;
+            if (self.barge_in_streak < 16) self.barge_in_streak += 1;
         } else {
             self.barge_in_streak = 0;
         }
-        const confirmed_barge_in = self.barge_in_streak >= 2;
+        const confirmed_barge_in = self.barge_in_streak >= 8; // 连续 8 帧 (160ms) 强近场人声确认真插话
 
         // 5. 软门限降噪（平滑增益，避免咔哒爆音）
         const target_gain: f32 = if (speech or confirmed_barge_in) 1.0 else 0.18;
@@ -357,7 +377,7 @@ pub fn upsample16kTo24k(in_16k: []const i16, out_24k: []i16) []i16 {
     return out_24k[0..oi];
 }
 
-/// 将 24kHz mono PCM16 降采样至 16kHz (精确 3:2 比例，支持原地复用同一缓冲区，用于 Realtime / EchoMe 下行)
+/// 将 24kHz mono PCM16 降采样至 16kHz (精确 3:2 比例 + 3-tap 抗混叠低通滤波，支持原地复用同一缓冲区)
 pub fn downsample24kTo16k(in_24k: []const i16, out_16k: []i16) []i16 {
     const out_len = @min((in_24k.len * 2) / 3, out_16k.len);
     if (in_24k.len == 0 or out_len == 0) return out_16k[0..0];
@@ -365,12 +385,15 @@ pub fn downsample24kTo16k(in_24k: []const i16, out_16k: []i16) []i16 {
     var oi: usize = 0;
     var ii: usize = 0;
     while (oi < out_len and ii < in_24k.len) {
-        out_16k[oi] = in_24k[ii];
+        const s_prev: i32 = if (ii > 0) in_24k[ii - 1] else in_24k[0];
+        const s0: i32 = in_24k[ii];
+        const s1: i32 = in_24k[@min(ii + 1, in_24k.len - 1)];
+        const s2: i32 = in_24k[@min(ii + 2, in_24k.len - 1)];
+
+        out_16k[oi] = @intCast(@divTrunc(s_prev + 2 * s0 + s1, 4));
         oi += 1;
         if (oi < out_len) {
-            const a: i32 = in_24k[@min(ii + 1, in_24k.len - 1)];
-            const b: i32 = in_24k[@min(ii + 2, in_24k.len - 1)];
-            out_16k[oi] = @intCast(@divTrunc(a + b, 2));
+            out_16k[oi] = @intCast(@divTrunc(s1 + s2, 2));
             oi += 1;
         }
         ii += 3;

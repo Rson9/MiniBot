@@ -45,6 +45,7 @@ extern fn esp_transport_read(t: TransportHandle, buffer: [*]u8, len: c_int, time
 extern fn esp_transport_poll_read(t: TransportHandle, timeout_ms: c_int) c_int;
 extern fn esp_transport_ws_send_raw(t: TransportHandle, opcode: c_int, b: [*]const u8, len: c_int, timeout_ms: c_int) c_int;
 extern fn esp_transport_ws_get_read_opcode(t: TransportHandle) c_int;
+extern fn esp_transport_ws_get_read_payload_len(t: TransportHandle) c_int;
 extern fn esp_transport_ws_get_fin_flag(t: TransportHandle) bool;
 extern fn esp_transport_close(t: TransportHandle) c_int;
 extern fn esp_transport_destroy(t: TransportHandle) sys.esp_err_t;
@@ -168,11 +169,11 @@ fn parseWsUrl(raw: []const u8) ?ParsedUrl {
 // ======================== 主任务循环 ========================
 
 fn voiceTask(_: ?*anyopaque) callconv(.c) void {
-    // 强制从 8MB Octal PSRAM 分配语音/Opus/DSP/KWS 大缓冲 (~110 KB)，绝不挤占内部 SRAM（留给 Wi-Fi/BLE/TLS）
+    // 强制从 8MB Octal PSRAM 分配语音/Opus/DSP/KWS 大缓冲 (~180 KB)，绝不挤占内部 SRAM（留给 Wi-Fi/BLE/TLS）
     var heap = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
     const alloc = heap.allocator();
 
-    const rx_buf = alloc.alloc(u8, 24576) catch return;
+    const rx_buf = alloc.alloc(u8, 65536) catch return;
     defer alloc.free(rx_buf);
     const pcm_in = alloc.alloc(i16, 960) catch return; // 60ms @ 16kHz
     defer alloc.free(pcm_in);
@@ -184,7 +185,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     defer alloc.free(b64_buf);
     const tx_buf = alloc.alloc(u8, 4608) catch return;
     defer alloc.free(tx_buf);
-    const pcm_out = alloc.alloc(i16, 8192) catch return;
+    const pcm_out = alloc.alloc(i16, 24576) catch return;
     defer alloc.free(pcm_out);
     const frontend = alloc.create(dsp.AudioFrontEnd) catch return;
     defer alloc.destroy(frontend);
@@ -477,6 +478,9 @@ fn runSession(
     var silence_frames: u32 = 0;
     var msg_len: usize = 0;
     var msg_opcode: c_int = 0;
+    var frame_rem: usize = 0;
+    var msg_overflow = false;
+    var discard_buf: [512]u8 = undefined;
 
     // 若已录制自定义唤醒词或内置了 MiniBot 权重，默认离线待机（不传音频省流量）；喊出唤醒词或按 BOOT 键后唤醒进入对话
     var awake = !hasAnyWakeWord();
@@ -501,23 +505,62 @@ fn runSession(
             idf.rtos.Task.delay(1);
         }
 
-        // 1. 排空服务端所有已到达的 WS 消息（首包短等 5ms，后续 0ms 非阻塞连读，避免文本 delta 拖慢播音）
+        // 1. 排空服务端所有已到达的 WS 消息（按 payload_len 完整重组跨多 TCP 分片的 10KB+ 大音频帧）
         var rx_burst: usize = 0;
-        while (rx_burst < 24) : (rx_burst += 1) {
-            const wait_ms: c_int = if (rx_burst == 0) 5 else 0;
-            const poll = esp_transport_poll_read(ws, wait_ms);
-            if (poll < 0) return;
-            if (poll == 0) break;
+        rx_loop: while (rx_burst < 32) : (rx_burst += 1) {
+            if (frame_rem == 0) {
+                const wait_ms: c_int = if (rx_burst == 0) 2 else 0;
+                const poll = esp_transport_poll_read(ws, wait_ms);
+                if (poll < 0) return;
+                if (poll == 0) break;
 
-            const space = rx_buf.len - msg_len;
-            const r = esp_transport_read(ws, rx_buf.ptr + msg_len, @intCast(space), 100);
-            if (r < 0) return;
-            if (r > 0) {
+                const space = rx_buf.len - msg_len;
+                const use_rx = (space > 0 and !msg_overflow);
+                const dst_ptr: [*]u8 = if (use_rx) rx_buf.ptr + msg_len else &discard_buf;
+                const max_len: c_int = @intCast(if (use_rx) space else discard_buf.len);
+
+                const r = esp_transport_read(ws, dst_ptr, max_len, 250);
+                if (r < 0) return;
+                if (r == 0) break; // 控制帧 (PING/PONG) 已由底层内部处理，或读超时
+
+                const got: usize = @intCast(r);
                 const op = esp_transport_ws_get_read_opcode(ws) & 0x0F;
                 if (msg_len == 0 and op != 0) msg_opcode = op;
-                msg_len += @intCast(r);
-                const fin = esp_transport_ws_get_fin_flag(ws);
-                if (fin or msg_len >= rx_buf.len) {
+                const plen_c = esp_transport_ws_get_read_payload_len(ws);
+                const plen: usize = if (plen_c > r) @intCast(plen_c) else got;
+                frame_rem = plen - got;
+
+                if (use_rx) {
+                    msg_len += got;
+                } else {
+                    msg_overflow = true;
+                }
+            }
+
+            // esp_transport_ws_get_fin_flag 在首段 TCP (1.4KB) 读完 WS 头后即置 true；
+            // 必须继续读完当前 WS 帧的剩余 frame_rem 字节，绝不能提前截断丢弃大包！
+            while (frame_rem > 0) {
+                const space = rx_buf.len - msg_len;
+                const use_rx = (space > 0 and !msg_overflow);
+                const dst_ptr: [*]u8 = if (use_rx) rx_buf.ptr + msg_len else &discard_buf;
+                const cap: usize = if (use_rx) space else discard_buf.len;
+                const to_read: c_int = @intCast(@min(cap, frame_rem));
+
+                const r = esp_transport_read(ws, dst_ptr, to_read, 250);
+                if (r < 0) return;
+                if (r == 0) break :rx_loop; // Wi-Fi 瞬时抖动未收齐，保留 frame_rem 下一轮无缝续读
+
+                const got: usize = @intCast(r);
+                frame_rem -|= got;
+                if (use_rx) {
+                    msg_len += got;
+                } else {
+                    msg_overflow = true;
+                }
+            }
+
+            if (esp_transport_ws_get_fin_flag(ws)) {
+                if (!msg_overflow and msg_len > 0) {
                     if (msg_opcode == WS_OPCODE_CLOSE) return;
                     if (msg_opcode == WS_OPCODE_PING) {
                         _ = esp_transport_ws_send_raw(ws, WS_OPCODE_PONG | WS_OPCODE_FIN, rx_buf.ptr, @intCast(msg_len), 1000);
@@ -545,8 +588,10 @@ fn runSession(
                             ),
                         }
                     }
-                    msg_len = 0;
                 }
+                msg_len = 0;
+                msg_opcode = 0;
+                msg_overflow = false;
             }
         }
 
@@ -698,14 +743,14 @@ fn runSession(
                 }
             },
             .realtime => {
-                // 播音期间（含 PSRAM 抖动缓冲播音中）仅在本地跑 AEC + 双讲打断检测，不向 Wi-Fi 发上行包
+                // 播音期间（含 PSRAM 抖动缓冲与 I2S DMA 尾音排空期）仅在本地跑 AEC + 双讲打断检测，不向 Wi-Fi 发上行包
                 if (active_speaking) {
+                    opus_acc_fill = 0;
                     if (fe.barge_in or ptt) {
                         log.info("Realtime 检测到说话打断，取消当前回复", .{});
                         snd.abortPlayback();
                         speaking = false;
                         was_active_speaking = false;
-                        opus_acc_fill = 0;
                         pushMood(.listening);
                         if (!wsSendText(ws, "{\"type\":\"response.cancel\"}")) return;
                         _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
