@@ -1,13 +1,9 @@
 # MiniBot
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Zig-0.17.0--xtensa-F7A41D?style=flat-square&logo=zig&logoColor=white" alt="Zig" />
-  <img src="https://img.shields.io/badge/MCU-ESP32--S3--N16R8-E7352C?style=flat-square&logo=espressif&logoColor=white" alt="ESP32-S3" />
-  <img src="https://img.shields.io/badge/ESP--IDF-v6.1.1-blue?style=flat-square" alt="ESP-IDF" />
-  <img src="https://img.shields.io/badge/Voice-Xiaozhi%20%7C%20OpenAI%20Realtime-10B981?style=flat-square" alt="Voice Protocols" />
-  <img src="https://img.shields.io/badge/Build-~2s-blueviolet?style=flat-square" alt="Build Time" />
-  <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-lightgrey?style=flat-square" alt="License" />
-</p>
+![Zig](https://img.shields.io/badge/Zig-0.17--xtensa-F7A41D?style=flat-square&logo=zig&logoColor=white)
+![ESP32-S3](https://img.shields.io/badge/ESP32--S3-N16R8-E7352C?style=flat-square&logo=espressif&logoColor=white)
+![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v6.1.1-2563EB?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-10B981?style=flat-square)
 
 专为 **ESP32-S3-N16R8**（16MB Flash + 8MB Octal PSRAM）打造的 **100% 纯 Zig** 智能家居 AI 语音桌宠固件。
 
