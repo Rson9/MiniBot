@@ -103,8 +103,9 @@ fn pushMood(m: pet_face.Mood) void {
 pub fn start(snd: *audio.Audio, ir_dev: *const ir.IrTransceiver) !void {
     g_audio = snd;
     g_ir = ir_dev;
-    // 音频 DSP + KWS + Opus 放后台较低优先级 (2)，绝不抢占 Wi-Fi / DHCP / HTTP Web 控制台
-    _ = try idf.rtos.Task.create(voiceTask, "zig_voice", 24576, null, 2);
+    // 将重负载音频 DSP + KWS + Opus + WS 绑定到独立 CPU Core 1，
+    // 让 Core 0 专心跑 Wi-Fi / TCP / 30FPS 屏幕动效与按键，彻底消除说话时卡顿
+    _ = try idf.rtos.Task.createPinnedToCore(voiceTask, "zig_voice", 24576, null, 2, 1);
     log.info("语音客户端任务已启动 (支持小智协议 & OpenAI Realtime)", .{});
 }
 
@@ -480,6 +481,7 @@ fn runSession(
     var awake = !hasAnyWakeWord();
     var awake_idle_frames: u32 = 0;
     var ping_frames: u32 = 0;
+    var wdt_yield_cnt: u8 = 0;
     var wake_in_speech = false;
     var wake_sil: u32 = 0;
     var opus_acc_fill: usize = 0;
@@ -489,6 +491,13 @@ fn runSession(
     while (true) {
         if (@atomicLoad(bool, &g_reconnect_req, .acquire) or wifi.getState() != .connected or getEnrollStep() >= 0) {
             return;
+        }
+
+        // 每 5 轮主动让出 1 个 FreeRTOS Tick 给 IDLE1 喂看门狗，防止长语音连续播音触发 5s WDT 重启
+        wdt_yield_cnt += 1;
+        if (wdt_yield_cnt >= 5) {
+            wdt_yield_cnt = 0;
+            idf.rtos.Task.delay(1);
         }
 
         // 1. 排空服务端所有已到达的 WS 消息（首包短等 5ms，后续 0ms 非阻塞连读，避免文本 delta 拖慢播音）
@@ -681,25 +690,43 @@ fn runSession(
                 }
             },
             .realtime => {
-                // 播音期间检测到用户开口打断：本地立即止音并通知服务端取消当前回复
-                if (speaking and (fe.barge_in or ptt)) {
-                    log.info("Realtime 检测到说话打断，取消当前回复", .{});
-                    snd.abortPlayback();
-                    speaking = false;
-                    pushMood(.listening);
-                    if (!wsSendText(ws, "{\"type\":\"response.cancel\"}")) return;
+                // 播音期间仅在本地跑 AEC + 双讲打断检测，不向 Wi-Fi 狂发上行包（消除半双工射频碰撞与回声串音）
+                if (speaking) {
+                    if (fe.barge_in or ptt) {
+                        log.info("Realtime 检测到说话打断，取消当前回复", .{});
+                        snd.abortPlayback();
+                        speaking = false;
+                        opus_acc_fill = 0;
+                        pushMood(.listening);
+                        if (!wsSendText(ws, "{\"type\":\"response.cancel\"}")) return;
+                        _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
+                    } else {
+                        continue;
+                    }
                 }
 
-                // 全双工流式上行：经过 AEC 回声消除和降噪的 16kHz PCM16 上采样至 24kHz（兼容 OpenAI Realtime / EchoMe）
-                const up24 = dsp.upsample16kTo24k(samples, pcm_24k);
-                const bytes = std.mem.sliceAsBytes(up24);
-                const encoded = std.base64.standard.Encoder.encode(b64_buf, bytes);
-                const msg = std.fmt.bufPrint(
-                    tx_buf,
-                    "{{\"type\":\"input_audio_buffer.append\",\"audio\":\"{s}\"}}",
-                    .{encoded},
-                ) catch continue;
-                if (!wsSendText(ws, msg)) return;
+                // 攒满 60ms (960 样本) 批量上采样至 24kHz 发送一次，包率从 50包/秒 降至 16包/秒，大幅减轻 TCP/Wi-Fi 压力
+                var s_idx: usize = 0;
+                while (s_idx < samples.len) {
+                    const need = opus_acc.len - opus_acc_fill;
+                    const take = @min(need, samples.len - s_idx);
+                    @memcpy(opus_acc[opus_acc_fill .. opus_acc_fill + take], samples[s_idx .. s_idx + take]);
+                    opus_acc_fill += take;
+                    s_idx += take;
+
+                    if (opus_acc_fill == opus_acc.len) {
+                        opus_acc_fill = 0;
+                        const up24 = dsp.upsample16kTo24k(opus_acc, pcm_24k);
+                        const bytes = std.mem.sliceAsBytes(up24);
+                        const encoded = std.base64.standard.Encoder.encode(b64_buf, bytes);
+                        const msg = std.fmt.bufPrint(
+                            tx_buf,
+                            "{{\"type\":\"input_audio_buffer.append\",\"audio\":\"{s}\"}}",
+                            .{encoded},
+                        ) catch break;
+                        if (!wsSendText(ws, msg)) return;
+                    }
+                }
             },
         }
     }
