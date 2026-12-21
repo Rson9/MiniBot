@@ -28,7 +28,7 @@ pub const ServerProto = enum(u8) {
 };
 
 pub const Settings = struct {
-    ble_enabled: bool = true,
+    ble_enabled: bool = false, // 默认关闭 BLE 让 Wi-Fi 独占 2.4GHz 射频 (WIFI_PS_NONE 2ms 低延迟语音)
     brightness: u8 = 100, // 0..100
     volume: u8 = 80, // 0..100
     server_proto: ServerProto = .xiaozhi,

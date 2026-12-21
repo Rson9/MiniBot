@@ -204,9 +204,11 @@ pub const AudioFrontEnd = struct {
     speech_hangover: u8 = 0,
     barge_in_streak: u8 = 0,
     gain_smooth: f32 = 1.0,
+    mic_f: [960]f32 = @splat(0),
+    ref_f: [960]f32 = @splat(0),
 
     /// 原地处理一帧 16-bit PCM 麦克风音频（推荐 20ms~60ms = 320~960 样本）
-    /// mic_pcm: 输入原始麦波形，输出去直流+回声消除+软门限降噪后的干净 PCM
+    /// mic_pcm: 输入原始麦波形，输出去直流+回声消除+清晰增益后的干净 PCM
     /// ref_pcm: 同步从 RefRing 取出的喇叭参考波形
     pub fn process(self: *AudioFrontEnd, mic_pcm: []i16, ref_pcm: []const i16) FrameResult {
         const n = @min(mic_pcm.len, ref_pcm.len);
@@ -216,8 +218,8 @@ pub const AudioFrontEnd = struct {
 
         const max_chunk = 960;
         const cnt = @min(n, max_chunk);
-        var mic_f: [max_chunk]f32 = undefined;
-        var ref_f: [max_chunk]f32 = undefined;
+        const mic_f = self.mic_f[0..cnt];
+        const ref_f = self.ref_f[0..cnt];
 
         const inv_i16: f32 = 1.0 / 32768.0;
         for (0..cnt) |i| {
@@ -241,9 +243,9 @@ pub const AudioFrontEnd = struct {
         const rms = @sqrt(pow_sum / @as(f32, @floatFromInt(cnt)));
         const zcr = @as(f32, @floatFromInt(zero_crossings)) / @as(f32, @floatFromInt(cnt));
 
-        // 3. 自适应底噪跟踪（仅在非远端播音、非人声高能量时慢速更新）
-        const snr_thresh = @max(self.noise_floor * 2.6, 0.018);
-        const voice_zcr_ok = zcr >= 0.015 and zcr <= 0.42;
+        // 3. 自适应底噪跟踪（放宽过零率上限至 0.78，完整覆盖普通话 x/sh/s/q/c 清擦音辅音！）
+        const snr_thresh = @max(self.noise_floor * 2.2, 0.012);
+        const voice_zcr_ok = zcr >= 0.010 and zcr <= 0.78;
         const raw_speech = (rms > snr_thresh) and voice_zcr_ok;
 
         if (!aec_res.far_active) {
@@ -252,12 +254,12 @@ pub const AudioFrontEnd = struct {
             } else if (!raw_speech) {
                 self.noise_floor = self.noise_floor * 0.985 + rms * 0.015;
             }
-            self.noise_floor = std.math.clamp(self.noise_floor, 0.004, 0.06);
+            self.noise_floor = std.math.clamp(self.noise_floor, 0.004, 0.05);
         }
 
-        // 4. 挂起平滑（防止字间短停顿误切断）& 连续双讲防抖（连续 2 帧确认真插话）
+        // 4. 挂起平滑（防止字间短停顿误切断）& 连续双讲防抖
         if (raw_speech) {
-            self.speech_hangover = 6;
+            self.speech_hangover = 7;
         } else if (self.speech_hangover > 0) {
             self.speech_hangover -= 1;
         }
@@ -270,10 +272,11 @@ pub const AudioFrontEnd = struct {
         }
         const confirmed_barge_in = self.barge_in_streak >= 8; // 连续 8 帧 (160ms) 强近场人声确认真插话
 
-        // 5. 软门限降噪（平滑增益，避免咔哒爆音）
-        const target_gain: f32 = if (speech or confirmed_barge_in) 1.0 else 0.18;
+        // 5. 输出增益：单讲收音时保持连续自然波形（1.35x 清晰度增益，严禁 0.18 硬门限切碎辅音导致 ASR 误识！）；
+        //    仅在远端喇叭播音且无插话时配合 AEC 进一步压低残余回声。
+        const target_gain: f32 = if (!aec_res.far_active or confirmed_barge_in) 1.35 else 0.18;
         for (0..cnt) |i| {
-            self.gain_smooth = self.gain_smooth * 0.96 + target_gain * 0.04;
+            self.gain_smooth = self.gain_smooth * 0.95 + target_gain * 0.05;
             const out_val = std.math.clamp(mic_f[i] * self.gain_smooth * 32767.0, -32768.0, 32767.0);
             mic_pcm[i] = @intFromFloat(out_val);
         }

@@ -262,6 +262,33 @@ pub const Audio = struct {
         }
     }
 
+    /// 非阻塞尝试读取一帧完整麦克风采样（如 20ms = 320 样本）：无已就绪 DMA 块时 0ms 立即返回 0，绝不阻塞网络收包！
+    pub fn tryReadMicFrame(self: *Audio, out: []i16) usize {
+        var raw: [160]i32 = undefined;
+        const target: usize = @min(out.len, 320);
+        if (target == 0) return 0;
+
+        var total: usize = 0;
+        while (total < target) {
+            const step: usize = @min(target - total, raw.len);
+            const wait_ms: u32 = if (total == 0) 0 else 25;
+            var bytes_read: usize = 0;
+            _ = idf.i2s.channelRead(self.rx_chan, &raw, step * @sizeOf(i32), &bytes_read, wait_ms) catch {};
+            const got = bytes_read / @sizeOf(i32);
+            if (got == 0) break;
+            for (0..got) |i| {
+                out[total + i] = @intCast(std.math.clamp(raw[i] >> 14, std.math.minInt(i16), std.math.maxInt(i16)));
+            }
+            total += got;
+            if (got < step and total == got) {
+                // 首读仅拿到部分字节，下一轮带 25ms 超时补齐
+                continue;
+            }
+            if (got < step) break;
+        }
+        return total;
+    }
+
     /// 从麦克风读取原始 32-bit 采样并转为 16-bit PCM（带超时 ms，保留已读部分不丢帧）
     pub fn readMicPcm16Timeout(self: *Audio, out: []i16, timeout_ms: u32) !usize {
         var raw: [256]i32 = undefined;
@@ -293,6 +320,7 @@ var beep_req_seq: u32 = 0;
 fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
     var handled_beep: u32 = 0;
     var streaming = false;
+    var prebuffer_wait_ticks: u8 = 0;
     var tail_hold_ticks: u8 = 0; // 覆盖 160ms I2S TX DMA 硬件队列排空 + 60ms 腔体余振
     var chunk: [320]i16 = undefined; // 20ms @ 16kHz
 
@@ -316,6 +344,7 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
         };
         if (@atomicLoad(bool, &snd.playback_aborted, .acquire)) {
             streaming = false;
+            prebuffer_wait_ticks = 0;
             tail_hold_ticks = 0;
             @atomicStore(bool, &g_play_active, false, .release);
             idf.rtos.Task.delayMs(10);
@@ -328,8 +357,15 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
         const flush_done = @atomicLoad(bool, &g_play_flush_done, .acquire);
 
         if (!streaming) {
-            if (avail >= prebuffer_samples or (flush_done and avail > 0)) {
+            if (avail > 0 and prebuffer_wait_ticks < 30) {
+                prebuffer_wait_ticks += 1;
+            } else if (avail == 0) {
+                prebuffer_wait_ticks = 0;
+            }
+            // 对齐浏览器 VoicePlayer：攒够 240ms 或满 250ms 超时或收到 audio.done 即刻开播，杜绝短分句尾音卡住
+            if (avail >= prebuffer_samples or (avail > 0 and (flush_done or prebuffer_wait_ticks >= 25))) {
                 streaming = true;
+                prebuffer_wait_ticks = 0;
                 @atomicStore(bool, &g_play_active, true, .release);
             } else {
                 if (tail_hold_ticks > 0) {

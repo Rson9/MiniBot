@@ -141,7 +141,8 @@ const uuid_chr_mood = BleUuid16{ .value = 0xFFF3 };
 
 var own_addr_type: u8 = 0;
 var hs_synced: bool = false;
-var ble_enabled: bool = true;
+var stack_active: bool = false;
+var ble_enabled: bool = false;
 var pending_mood_raw: u8 = 0xFF;
 
 const gatt_chrs = [_]BleGattChrDef{
@@ -172,10 +173,20 @@ const gatt_svcs = [_]BleGattSvcDef{
     .{}, // 结束哨兵
 };
 
-/// 启动 NimBLE 外设（根据 enabled 决定是否立刻开始广播 "MiniBot"）
+/// 按需启动 NimBLE 外设：关闭时不初始化蓝牙控制器，确保 Wi-Fi 运行在 WIFI_PS_NONE (~2ms 极低延迟)
 pub fn init(enabled: bool) !void {
     @atomicStore(bool, &ble_enabled, enabled, .release);
+    if (!enabled) {
+        _ = idf.sys.esp_wifi_set_ps(idf.sys.WIFI_PS_NONE);
+        return;
+    }
+    try startStack();
+}
+
+fn startStack() !void {
+    if (@atomicLoad(bool, &stack_active, .acquire)) return;
     try idf.err.espCheckError(nimble_port_init());
+    _ = idf.sys.esp_coex_preference_set(0); // ESP_COEX_PREFER_WIFI
 
     ble_hs_cfg.reset_cb = onReset;
     ble_hs_cfg.sync_cb = onSync;
@@ -187,6 +198,7 @@ pub fn init(enabled: bool) !void {
     if (ble_gatts_add_svcs(&gatt_svcs) != 0) return error.BleGattAddFailed;
     _ = ble_svc_gap_device_name_set(device_name);
 
+    @atomicStore(bool, &stack_active, true, .release);
     nimble_port_freertos_init(bleHostTask);
     log.info("BLE NimBLE 已启动，广播名称: {s} (Service 0xFFF0)", .{device_name});
 }
@@ -206,15 +218,24 @@ fn onReset(reason: c_int) callconv(.c) void {
     log.warn("BLE 协议栈复位: reason={d}", .{reason});
 }
 
-/// 动态开关蓝牙广播（供 Web 控制台随时启停）
+/// 动态开关蓝牙广播（运行期仅安全启停 GAP 广播，绝不卸载共享 2.4GHz PHY 以免打断 Wi-Fi；开机为关时完全不启动蓝牙控制器）
 pub fn setEnabled(enabled: bool) void {
     @atomicStore(bool, &ble_enabled, enabled, .release);
-    if (!@atomicLoad(bool, &hs_synced, .acquire)) return;
     if (enabled) {
-        startAdvertising();
+        if (!@atomicLoad(bool, &stack_active, .acquire)) {
+            startStack() catch |err| {
+                log.warn("动态启动 BLE 失败: {s}", .{@errorName(err)});
+            };
+        } else if (@atomicLoad(bool, &hs_synced, .acquire)) {
+            startAdvertising();
+        }
     } else {
-        _ = ble_gap_adv_stop();
-        log.info("BLE 广播已关闭", .{});
+        if (@atomicLoad(bool, &stack_active, .acquire) and @atomicLoad(bool, &hs_synced, .acquire)) {
+            _ = ble_gap_adv_stop();
+            log.info("BLE 广播已停止（重启后将彻底关闭蓝牙控制器以释放零休眠 Wi-Fi）", .{});
+        } else {
+            _ = idf.sys.esp_wifi_set_ps(idf.sys.WIFI_PS_NONE);
+        }
     }
 }
 
@@ -243,7 +264,10 @@ fn startAdvertising() void {
     };
     _ = ble_gap_adv_set_data(&adv_data, adv_data.len);
 
-    var params = BleGapAdvParams{};
+    var params = BleGapAdvParams{
+        .itvl_min = 800, // 500ms 低功耗慢速广播，减少与 Wi-Fi 争抢天线
+        .itvl_max = 1280, // 800ms
+    };
     const rc = ble_gap_adv_start(own_addr_type, null, BLE_HS_FOREVER, &params, onGapEvent, null);
     if (rc == 0) {
         log.info("BLE 广播中: {s}", .{device_name});

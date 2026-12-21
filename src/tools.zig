@@ -19,7 +19,7 @@ const log = std.log.scoped(.tools);
 /// 小智 MCP `tools/list` 工具数组 (JSON)
 pub const mcp_tools_list_json =
     "[" ++
-    "{\"name\":\"get_device_status\",\"description\":\"获取MiniBot当前屏幕亮度、音量及用户已绑定的红外家电列表\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
+    "{\"name\":\"get_device_status\",\"description\":\"仅当用户明确询问当前亮度、音量或已绑定了哪些红外家电时才调用；日常闲聊或直接调节设备时严禁调用\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
     "{\"name\":\"set_brightness\",\"description\":\"调节MiniBot屏幕亮度(0到100)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"brightness\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"brightness\"]}}," ++
     "{\"name\":\"set_volume\",\"description\":\"调节MiniBot扬声器音量(0到100)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"volume\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"volume\"]}}," ++
     "{\"name\":\"set_mood\",\"description\":\"切换MiniBot屏幕表情\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mood\":{\"type\":\"string\",\"enum\":[\"idle\",\"happy\",\"angry\",\"shy\",\"shocked\",\"sleepy\",\"thinking\"]}},\"required\":[\"mood\"]}}," ++
@@ -30,7 +30,7 @@ pub const mcp_tools_list_json =
 /// OpenAI Realtime `session.update` 的 `tools` 数组 (JSON)
 pub const realtime_tools_json =
     "[" ++
-    "{\"type\":\"function\",\"name\":\"get_device_status\",\"description\":\"获取MiniBot当前屏幕亮度、音量及用户已绑定的红外家电列表\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}," ++
+    "{\"type\":\"function\",\"name\":\"get_device_status\",\"description\":\"仅当用户明确询问当前亮度、音量或已绑定了哪些红外家电时才调用；日常闲聊或直接调节设备时严禁调用\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}," ++
     "{\"type\":\"function\",\"name\":\"set_brightness\",\"description\":\"调节MiniBot屏幕亮度(0到100)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"brightness\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"brightness\"]}}," ++
     "{\"type\":\"function\",\"name\":\"set_volume\",\"description\":\"调节MiniBot扬声器音量(0到100)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"volume\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"volume\"]}}," ++
     "{\"type\":\"function\",\"name\":\"set_mood\",\"description\":\"切换MiniBot屏幕表情\",\"parameters\":{\"type\":\"object\",\"properties\":{\"mood\":{\"type\":\"string\",\"enum\":[\"idle\",\"happy\",\"angry\",\"shy\",\"shocked\",\"sleepy\",\"thinking\"]}},\"required\":[\"mood\"]}}," ++
