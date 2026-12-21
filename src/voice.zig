@@ -490,10 +490,14 @@ fn runSession(
             return;
         }
 
-        // 1. 接收服务端消息（短超时 15ms，保证音频发送低延迟）
-        const poll = esp_transport_poll_read(ws, 15);
-        if (poll < 0) return;
-        if (poll > 0) {
+        // 1. 排空服务端所有已到达的 WS 消息（首包短等 5ms，后续 0ms 非阻塞连读，避免文本 delta 拖慢播音）
+        var rx_burst: usize = 0;
+        while (rx_burst < 24) : (rx_burst += 1) {
+            const wait_ms: c_int = if (rx_burst == 0) 5 else 0;
+            const poll = esp_transport_poll_read(ws, wait_ms);
+            if (poll < 0) return;
+            if (poll == 0) break;
+
             const space = rx_buf.len - msg_len;
             const r = esp_transport_read(ws, rx_buf.ptr + msg_len, @intCast(space), 100);
             if (r < 0) return;
@@ -536,8 +540,10 @@ fn runSession(
         }
 
         // 2. 采集麦克风 -> 纯 Zig DSP 前端 (HPF + NLMS AEC 回声消除 + 自适应降噪 VAD) -> 上行
+        // 播音期间用 20ms 小块 (320 样本) 采麦，避免阻塞 60ms 导致喇叭 DMA 欠载卡顿
         const snd = g_audio orelse continue;
-        const samples_read = snd.readMicPcm16Timeout(pcm_in, 20) catch 0;
+        const mic_slice = if (speaking) pcm_in[0..320] else pcm_in;
+        const samples_read = snd.readMicPcm16Timeout(mic_slice, 15) catch 0;
         if (samples_read == 0) continue;
 
         const samples = pcm_in[0..samples_read];
@@ -803,7 +809,7 @@ fn handleRealtimeJson(ws: TransportHandle, tx_buf: []u8, json: []const u8, pcm_o
 
     if (std.mem.eql(u8, msg_type, "response.audio.done") or std.mem.eql(u8, msg_type, "response.done")) {
         speaking.* = false;
-        if (g_audio) |snd| snd.playSilence(140) catch {};
+        if (g_audio) |snd| snd.playSilence(220) catch {};
         pushMood(.idle);
         return;
     }

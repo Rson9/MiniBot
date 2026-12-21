@@ -85,10 +85,11 @@ pub const Audio = struct {
         try idf.i2s.channelEnable(self.rx_chan);
 
         // 2. 初始化 MAX98357A 功放喇叭 (I2S_NUM_1 TX)
+        // 12×240 = 180ms 播音环形缓冲，彻底吸收网络抖动与并发录音间隙，杜绝播音卡顿
         var tx_chan_cfg: sys.i2s_chan_config_t = std.mem.zeroes(sys.i2s_chan_config_t);
         tx_chan_cfg.id = sys.I2S_NUM_1;
         tx_chan_cfg.role = sys.I2S_ROLE_MASTER;
-        tx_chan_cfg.dma_desc_num = 6;
+        tx_chan_cfg.dma_desc_num = 12;
         tx_chan_cfg.dma_frame_num = 240;
         tx_chan_cfg.auto_clear_before_cb = true;
         try idf.i2s.newChannel(&tx_chan_cfg, &self.tx_chan, null);
@@ -153,7 +154,7 @@ pub const Audio = struct {
     pub fn abortPlayback(self: *Audio) void {
         @atomicStore(bool, &self.playback_aborted, true, .release);
         g_ref_ring.clear();
-        self.playSilence(140) catch {};
+        self.playSilence(220) catch {};
     }
 
     /// 新一轮播音开始前清除打断标志
@@ -180,10 +181,10 @@ pub const Audio = struct {
         try self.playSilence(120);
     }
 
-    /// 播放短促清脆的交互提示音（140ms 静音稳稳冲刷全部 6×240=90ms DMA 缓冲）
+    /// 播放短促清脆的交互提示音（220ms 静音稳稳冲刷全部 12×240=180ms DMA 缓冲）
     pub fn playBeep(self: *Audio) !void {
         try self.playTone(784.00, 55, 9000); // G5
-        try self.playSilence(140);
+        try self.playSilence(220);
     }
 
     /// 异步触发一次交互提示音（零阻塞，不卡主循环/按键/屏幕）
