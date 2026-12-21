@@ -119,6 +119,22 @@ pub fn takePendingBrightness() ?u8 {
     return if (raw == 0xFF) null else raw;
 }
 
+/// 供语音/MCP/FC 工具实时调节屏幕亮度并触发延迟 NVS 落盘
+pub fn requestBrightness(val: u8) void {
+    const clamped = @min(val, 100);
+    config.settings.brightness = clamped;
+    @atomicStore(u8, &pending_brightness_raw, clamped, .release);
+    @atomicStore(bool, &pending_basic_save, true, .release);
+}
+
+/// 供语音/MCP/FC 工具实时调节音量并触发提示音与延迟 NVS 落盘
+pub fn requestVolume(val: u8) void {
+    const clamped = @min(val, 100);
+    config.settings.volume = clamped;
+    @atomicStore(bool, &pending_volume_beep, true, .release);
+    @atomicStore(bool, &pending_basic_save, true, .release);
+}
+
 pub fn takePendingVolumeBeep() bool {
     return @atomicRmw(bool, &pending_volume_beep, .Xchg, false, .acq_rel);
 }

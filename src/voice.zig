@@ -15,6 +15,7 @@ const dsp = @import("dsp.zig");
 const kws = @import("kws.zig");
 const kws_cnn = @import("kws_cnn.zig");
 const opus = @import("opus.zig");
+const tools = @import("tools.zig");
 const pet_face = @import("pet_face.zig");
 const ir = @import("ir.zig");
 
@@ -451,14 +452,14 @@ fn runSession(
     @atomicStore(bool, &g_connected, true, .release);
     log.info("语音服务已连接 ({s})", .{@tagName(proto)});
 
-    // 建连握手
+    // 建连握手（同时声明设备端硬件工具：小智走 MCP，Realtime 走原生 Function Calling）
     switch (proto) {
         .xiaozhi => {
-            const hello = "{\"type\":\"hello\",\"version\":1,\"transport\":\"websocket\",\"audio_params\":{\"format\":\"opus\",\"sample_rate\":16000,\"channels\":1,\"frame_duration\":60}}";
+            const hello = "{\"type\":\"hello\",\"version\":1,\"transport\":\"websocket\",\"features\":{\"mcp\":true},\"audio_params\":{\"format\":\"opus\",\"sample_rate\":16000,\"channels\":1,\"frame_duration\":60}}";
             if (!wsSendText(ws, hello)) return;
         },
         .realtime => {
-            const upd = "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"你是一只可爱机灵的桌面小宠物，回答简短自然。\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"}}}";
+            const upd = "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"audio\",\"text\"],\"instructions\":\"你是一只可爱机灵的桌面小宠物，回答简短自然；当用户要求调亮度、调音量、切表情或控制空调/电视/风扇时，直接调用对应设备工具。\",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\",\"turn_detection\":{\"type\":\"server_vad\"},\"tools\":" ++ tools.realtime_tools_json ++ ",\"tool_choice\":\"auto\"}}";
             if (!wsSendText(ws, upd)) return;
         },
     }
@@ -509,12 +510,16 @@ fn runSession(
                     } else if (msg_opcode == WS_OPCODE_TEXT) {
                         switch (proto) {
                             .xiaozhi => handleXiaozhiJson(
+                                ws,
+                                tx_buf,
                                 rx_buf[0..msg_len],
                                 &session_id,
                                 &session_id_len,
                                 &speaking,
                             ),
                             .realtime => handleRealtimeJson(
+                                ws,
+                                tx_buf,
                                 rx_buf[0..msg_len],
                                 pcm_out,
                                 &speaking,
@@ -686,12 +691,19 @@ fn runSession(
 // ======================== 小智协议消息处理 ========================
 
 fn handleXiaozhiJson(
+    ws: TransportHandle,
+    tx_buf: []u8,
     json: []const u8,
     session_id: *[64]u8,
     session_id_len: *usize,
     speaking: *bool,
 ) void {
     const msg_type = extractJsonStr(json, "type") orelse return;
+
+    if (std.mem.eql(u8, msg_type, "mcp")) {
+        handleXiaozhiMcp(ws, tx_buf, session_id[0..session_id_len.*], json);
+        return;
+    }
 
     if (std.mem.eql(u8, msg_type, "hello")) {
         if (extractJsonStr(json, "session_id")) |sid| {
@@ -734,8 +746,25 @@ fn handleXiaozhiJson(
 
 // ======================== OpenAI Realtime 消息处理 ========================
 
-fn handleRealtimeJson(json: []const u8, pcm_out: []i16, speaking: *bool) void {
+fn handleRealtimeJson(ws: TransportHandle, tx_buf: []u8, json: []const u8, pcm_out: []i16, speaking: *bool) void {
     const msg_type = extractJsonStr(json, "type") orelse return;
+
+    if (std.mem.eql(u8, msg_type, "response.function_call_arguments.done")) {
+        const call_id = extractJsonStr(json, "call_id") orelse return;
+        const name = extractJsonStr(json, "name") orelse return;
+        const args = extractJsonStr(json, "arguments") orelse "{}";
+        var res_buf: [256]u8 = undefined;
+        const exec = tools.execute(name, args, g_ir, &res_buf);
+        if (exec.mood) |m| pushMood(m);
+        const reply = std.fmt.bufPrint(
+            tx_buf,
+            "{{\"type\":\"conversation.item.create\",\"item\":{{\"type\":\"function_call_output\",\"call_id\":\"{s}\",\"output\":\"{s}\"}}}}",
+            .{ call_id, exec.text },
+        ) catch return;
+        _ = wsSendText(ws, reply);
+        _ = wsSendText(ws, "{\"type\":\"response.create\"}");
+        return;
+    }
 
     if (std.mem.eql(u8, msg_type, "input_audio_buffer.speech_started")) {
         speaking.* = false;
@@ -778,6 +807,79 @@ fn handleRealtimeJson(json: []const u8, pcm_out: []i16, speaking: *bool) void {
     if (std.mem.eql(u8, msg_type, "ir")) {
         dispatchIrCommand(json);
     }
+}
+
+/// 处理小智协议标准 MCP JSON-RPC 2.0 请求 (initialize / tools/list / tools/call)
+fn handleXiaozhiMcp(ws: TransportHandle, tx_buf: []u8, sid: []const u8, json: []const u8) void {
+    const method = extractJsonStr(json, "method") orelse return;
+    const req_id = extractJsonInt(json, "id") orelse return; // 通知类消息 (如 notifications/initialized) 无 id，不回复
+
+    if (std.mem.eql(u8, method, "initialize")) {
+        const resp = std.fmt.bufPrint(
+            tx_buf,
+            "{{\"session_id\":\"{s}\",\"type\":\"mcp\",\"payload\":{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"MiniBot\",\"version\":\"1.0.0\"}}}}}}}}",
+            .{ sid, req_id },
+        ) catch return;
+        _ = wsSendText(ws, resp);
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "tools/list")) {
+        const resp = std.fmt.bufPrint(
+            tx_buf,
+            "{{\"session_id\":\"{s}\",\"type\":\"mcp\",\"payload\":{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"tools\":{s}}}}}}}",
+            .{ sid, req_id, tools.mcp_tools_list_json },
+        ) catch return;
+        _ = wsSendText(ws, resp);
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "tools/call")) {
+        const name = extractJsonStr(json, "name") orelse return;
+        const args = extractJsonObject(json, "arguments") orelse "{}";
+        var res_buf: [256]u8 = undefined;
+        const exec = tools.execute(name, args, g_ir, &res_buf);
+        if (exec.mood) |m| pushMood(m);
+        const resp = std.fmt.bufPrint(
+            tx_buf,
+            "{{\"session_id\":\"{s}\",\"type\":\"mcp\",\"payload\":{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}}}}}",
+            .{ sid, req_id, exec.text },
+        ) catch return;
+        _ = wsSendText(ws, resp);
+    }
+}
+
+/// 提取 JSON 嵌套对象字段: `"key":{...}`
+fn extractJsonObject(json: []const u8, key: []const u8) ?[]const u8 {
+    var pat_buf: [48]u8 = undefined;
+    const pat = std.fmt.bufPrint(&pat_buf, "\"{s}\"", .{key}) catch return null;
+    const idx = std.mem.indexOf(u8, json, pat) orelse return null;
+    var i = idx + pat.len;
+    while (i < json.len and (json[i] == ' ' or json[i] == ':')) : (i += 1) {}
+    if (i >= json.len or json[i] != '{') return null;
+    const begin = i;
+    var depth: usize = 0;
+    var in_str = false;
+    while (i < json.len) : (i += 1) {
+        const c = json[i];
+        if (in_str) {
+            if (c == '\\' and i + 1 < json.len) {
+                i += 1;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '{') {
+            depth += 1;
+        } else if (c == '}') {
+            depth -= 1;
+            if (depth == 0) return json[begin .. i + 1];
+        }
+    }
+    return null;
 }
 
 // ======================== 红外与音频工具函数 ========================

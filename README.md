@@ -50,6 +50,7 @@
 │   ├── web_ui.html     # 编译期嵌入的单页智能家居配置界面
 │   ├── voice.zig       # 小智协议 (Opus) & OpenAI Realtime (24kHz PCM16) 语音客户端
 │   ├── opus.zig        # 精简 libopus 定点编解码 Zig 封装 (16k/24k 自适应)
+│   ├── tools.zig       # 统一硬件工具执行层 (小智 MCP & Realtime Function Calling)
 │   └── config.zig      # NVS Flash 持久化配置中心
 ├── tools/
 │   ├── preview_face.zig # 本机软件渲染表情 GIF 预览工具
