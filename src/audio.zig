@@ -66,8 +66,8 @@ extern fn i2s_channel_init_std_mode(handle: sys.i2s_chan_handle_t, std_cfg: *con
 /// 静态 BSS 喇叭参考环形缓冲（16 KB，供 AEC 同步读取实际已播出的波形）
 var g_ref_ring: dsp.RefRing = .{};
 
-/// PSRAM 流式播音抖动环形缓冲（131072 样本 = 8.19 秒 @ 16kHz = 256 KB PSRAM）
-const play_ring_cap: usize = 131072;
+/// PSRAM 流式播音抖动环形缓冲（1048576 样本 = 65.54 秒 @ 16kHz = 2 MB Octal PSRAM）
+const play_ring_cap: usize = 1048576;
 const play_ring_mask: usize = play_ring_cap - 1;
 const prebuffer_samples: usize = 3840; // 240ms 预缓冲，吸收云端 TTS 分句合成抖动
 
@@ -85,7 +85,7 @@ pub const Audio = struct {
     pub fn init() !Audio {
         var self = Audio{};
 
-        // 0. 从 8MB PSRAM 分配 256KB 流式播音环形缓冲
+        // 0. 从 8MB PSRAM 分配 2MB 流式播音环形缓冲（容纳 >65 秒超长回复预缓冲）
         if (g_play_buf == null) {
             var psram = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
             g_play_buf = try psram.allocator().alloc(i16, play_ring_cap);
@@ -156,21 +156,30 @@ pub const Audio = struct {
         try idf.i2s.channelWrite(self.tx_chan, bytes.ptr, bytes.len, &written, 1000);
     }
 
-    /// 非阻塞入队语音流 PCM（16kHz 原始音量）：网络线程 0.02ms 写完立即继续收包，由播放线程按实时音量平滑播出
+    /// 无损入队语音流 PCM（16kHz 原始音量）：
+    /// 2MB PSRAM 缓冲可零等待吸收 ~95 秒连续长回复；即使遇到数分钟长故事写满缓冲，也通过 10ms 流控反压等待消费，绝不截断拼贴音节导致混音！
     pub fn enqueuePcm(self: *Audio, samples: []const i16) void {
         if (samples.len == 0) return;
-        if (@atomicLoad(bool, &self.playback_aborted, .acquire)) return;
         const ring = g_play_buf orelse return;
 
-        const w = @atomicLoad(usize, &g_play_w, .monotonic);
-        const r = @atomicLoad(usize, &g_play_r, .acquire);
-        const free_space = play_ring_cap -| (w -% r);
-        const to_write = @min(samples.len, free_space);
-        for (0..to_write) |i| {
-            ring[(w +% i) & play_ring_mask] = samples[i];
+        var offset: usize = 0;
+        while (offset < samples.len) {
+            if (@atomicLoad(bool, &self.playback_aborted, .acquire)) return;
+            const w = @atomicLoad(usize, &g_play_w, .monotonic);
+            const r = @atomicLoad(usize, &g_play_r, .acquire);
+            const free_space = play_ring_cap -| (w -% r);
+            if (free_space == 0) {
+                idf.rtos.Task.delayMs(10);
+                continue;
+            }
+            const to_write = @min(samples.len - offset, free_space);
+            for (0..to_write) |i| {
+                ring[(w +% i) & play_ring_mask] = samples[offset + i];
+            }
+            @atomicStore(bool, &g_play_flush_done, false, .release);
+            @atomicStore(usize, &g_play_w, w +% to_write, .release);
+            offset += to_write;
         }
-        @atomicStore(bool, &g_play_flush_done, false, .release);
-        @atomicStore(usize, &g_play_w, w +% to_write, .release);
     }
 
     /// 兼容旧接口：入队流式语音（音量在播放线程出队时按最新 config.settings.volume 实时缩放）

@@ -825,11 +825,14 @@ fn runSession(
                     thinking_frames = 0;
                     if (fe.barge_in or ptt) {
                         log.info("Realtime 检测到说话打断，取消当前回复", .{});
+                        const was_server_speaking = speaking;
                         snd.abortPlayback();
                         speaking = false;
                         was_active_speaking = false;
                         pushMood(.listening);
-                        if (!wsSendText(ws, "{\"type\":\"response.cancel\"}")) return;
+                        if (was_server_speaking) {
+                            if (!wsSendText(ws, "{\"type\":\"response.cancel\"}")) return;
+                        }
                         _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
                     } else {
                         continue;
