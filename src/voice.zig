@@ -220,9 +220,9 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     defer alloc.free(opus_acc);
     const opus_tx = alloc.alloc(u8, 512) catch return;
     defer alloc.free(opus_tx);
-    // 4 秒 (64000 样本 @ 16kHz = 128KB PSRAM) 原生全双工上行预卷环形队列：
-    // 唤醒瞬间一边向云端握手打开 MOSS 全双工会话 (~1.2s)，一边无损暂存用户开口的首句语音，就绪后平滑倍速追帧，零漏字！
-    const rt_fifo = alloc.alloc(i16, 64000) catch return;
+    // 6 秒 (96000 样本 @ 16kHz = 192KB PSRAM) 原生全双工上行预卷环形队列：
+    // 唤醒瞬间一边向云端握手打开 MOSS 全双工会话 (~1.5~4.8s)，一边无损暂存用户开口的首句语音，就绪后平滑倍速追帧，零漏字！
+    const rt_fifo = alloc.alloc(i16, 96000) catch return;
     defer alloc.free(rt_fifo);
 
     while (true) {
@@ -529,6 +529,8 @@ fn runSession(
     var speaking = false;
     var thinking = false;
     var rx_audio_chunks: u32 = 0;
+    var rx_audio_gap_frames: u32 = 0;
+    var tool_mood_frames: u32 = 0;
     var thinking_frames: u32 = 0;
     var ptt_pending = false;
     var was_active_speaking = false;
@@ -677,6 +679,8 @@ fn runSession(
                                 &speaking,
                                 &thinking,
                                 &rx_audio_chunks,
+                                &rx_audio_gap_frames,
+                                &tool_mood_frames,
                                 &rt_audio_ready,
                                 &rt_audio_opening,
                                 &rt_retry_cooldown,
@@ -787,10 +791,30 @@ fn runSession(
             continue;
         }
 
+        // 若原生全双工模型 (如 MOSS-Live) 在工具调用期间暂未发 response.done、且喇叭已播完超过 600ms 无新音频帧到达，
+        // 自动释放 speaking 状态：既避免卡在工具笑脸，又立刻恢复上行音频流驱动全双工模型继续播报工具结果！
+        const hw_playing = snd.isPlaying();
+        if (proto == .realtime and speaking and !hw_playing) {
+            rx_audio_gap_frames += 1;
+            if (rx_audio_gap_frames >= 30) {
+                speaking = false;
+                rx_audio_gap_frames = 0;
+                snd.finishPlaybackTurn();
+            }
+        } else {
+            rx_audio_gap_frames = 0;
+        }
+
         // 服务端流式下发中 或 PSRAM 抖动缓冲仍在播音，均视为正在说话（保持 AEC 打断与防回声回灌）
-        const active_speaking = speaking or snd.isPlaying();
+        const active_speaking = speaking or hw_playing;
         if (!active_speaking and was_active_speaking) {
+            tool_mood_frames = 0;
             pushMood(if (awake) .listening else .idle);
+        } else if (tool_mood_frames > 0 and !active_speaking and !thinking) {
+            tool_mood_frames -= 1;
+            if (tool_mood_frames == 0) {
+                pushMood(if (awake) .listening else .idle);
+            }
         }
         was_active_speaking = active_speaking;
 
@@ -1158,6 +1182,8 @@ fn handleRealtimeJson(
     speaking: *bool,
     thinking: *bool,
     rx_audio_chunks: *u32,
+    rx_audio_gap_frames: *u32,
+    tool_mood_frames: *u32,
     rt_audio_ready: *bool,
     rt_audio_opening: *bool,
     rt_retry_cooldown: *u32,
@@ -1217,7 +1243,10 @@ fn handleRealtimeJson(
         const args = extractJsonStr(json, "arguments") orelse "{}";
         var res_buf: [256]u8 = undefined;
         const exec = tools.execute(name, args, g_ir, &res_buf);
-        if (exec.mood) |m| pushMood(m);
+        if (exec.mood) |m| {
+            pushMood(m);
+            tool_mood_frames.* = 100; // 工具表情展示 2 秒后若处于空闲倾听，自动恢复倾听圆眼
+        }
         const reply = std.fmt.bufPrint(
             tx_buf,
             "{{\"type\":\"conversation.item.create\",\"item\":{{\"type\":\"function_call_output\",\"call_id\":\"{s}\",\"output\":\"{s}\"}}}}",
@@ -1256,6 +1285,8 @@ fn handleRealtimeJson(
         }
         thinking.* = false;
         speaking.* = true;
+        rx_audio_gap_frames.* = 0;
+        tool_mood_frames.* = 0;
         pushMood(.speaking);
         if (extractJsonStr(json, "delta")) |b64| {
             const out_bytes = std.mem.sliceAsBytes(pcm_out);
