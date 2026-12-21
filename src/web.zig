@@ -344,6 +344,17 @@ fn handleHttpClient(fd: c_int, buf: []u8) void {
             return;
         }
 
+        if (std.mem.eql(u8, path, "/api/say")) {
+            var t_buf: [128]u8 = undefined;
+            const txt = extractFormField(body, "text", &t_buf) orelse "";
+            if (voice.requestSay(txt)) {
+                sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            } else {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"语音服务未连接\"}");
+            }
+            return;
+        }
+
         if (std.mem.eql(u8, path, "/api/ir/learn")) {
             var s_buf: [8]u8 = undefined;
             var n_buf: [32]u8 = undefined;

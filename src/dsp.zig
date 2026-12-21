@@ -244,7 +244,7 @@ pub const AudioFrontEnd = struct {
         const zcr = @as(f32, @floatFromInt(zero_crossings)) / @as(f32, @floatFromInt(cnt));
 
         // 3. 自适应底噪跟踪（放宽过零率上限至 0.78，完整覆盖普通话 x/sh/s/q/c 清擦音辅音！）
-        const snr_thresh = @max(self.noise_floor * 2.2, 0.012);
+        const snr_thresh = @max(self.noise_floor * 2.5, 0.016);
         const voice_zcr_ok = zcr >= 0.010 and zcr <= 0.78;
         const raw_speech = (rms > snr_thresh) and voice_zcr_ok;
 
@@ -259,7 +259,7 @@ pub const AudioFrontEnd = struct {
 
         // 4. 挂起平滑（防止字间短停顿误切断）& 连续双讲防抖
         if (raw_speech) {
-            self.speech_hangover = 7;
+            self.speech_hangover = 5;
         } else if (self.speech_hangover > 0) {
             self.speech_hangover -= 1;
         }

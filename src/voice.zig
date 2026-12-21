@@ -61,6 +61,20 @@ var g_reconnect_req: bool = false;
 var g_ptt_toggle: bool = false;
 var g_pending_mood: u8 = 0xFF;
 var g_enroll_step: i8 = -1; // -1 = 未录制, 0..2 = 正在录第 1..3 遍
+var g_say_buf: [128]u8 = @splat(0);
+var g_say_len: usize = 0;
+var g_say_pending: bool = false;
+
+/// 通过当前已连接的语音会话主动发送一句话触发 AI 语音回复
+pub fn requestSay(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \r\n\t");
+    if (trimmed.len == 0 or !isConnected()) return false;
+    const n = @min(trimmed.len, g_say_buf.len);
+    @memcpy(g_say_buf[0..n], trimmed[0..n]);
+    g_say_len = n;
+    @atomicStore(bool, &g_say_pending, true, .release);
+    return true;
+}
 
 pub fn isConnected() bool {
     return @atomicLoad(bool, &g_connected, .acquire);
@@ -175,7 +189,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     var heap = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
     const alloc = heap.allocator();
 
-    const rx_buf = alloc.alloc(u8, 65536) catch return;
+    const rx_buf = alloc.alloc(u8, 98304) catch return;
     defer alloc.free(rx_buf);
     const pcm_in = alloc.alloc(i16, 960) catch return; // 60ms @ 16kHz
     defer alloc.free(pcm_in);
@@ -187,7 +201,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     defer alloc.free(b64_buf);
     const tx_buf = alloc.alloc(u8, 4608) catch return;
     defer alloc.free(tx_buf);
-    const pcm_out = alloc.alloc(i16, 24576) catch return;
+    const pcm_out = alloc.alloc(i16, 36864) catch return;
     defer alloc.free(pcm_out);
     const frontend = alloc.create(dsp.AudioFrontEnd) catch return;
     defer alloc.destroy(frontend);
@@ -206,8 +220,6 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     defer alloc.free(opus_acc);
     const opus_tx = alloc.alloc(u8, 512) catch return;
     defer alloc.free(opus_tx);
-    const preroll_buf = alloc.alloc(i16, 320 * 9) catch return; // 180ms 语音起音预卷缓冲
-    defer alloc.free(preroll_buf);
 
     while (true) {
         @atomicStore(bool, &g_connected, false, .release);
@@ -237,7 +249,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
         const proto = config.settings.server_proto;
         log.info("正在连接语音服务 ({s}): {s}", .{ @tagName(proto), config.settings.serverUrl() });
 
-        runSession(proto, &url, frontend, detector, cnn_det, &opus_enc, &opus_dec, opus_acc, opus_tx, preroll_buf, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
+        runSession(proto, &url, frontend, detector, cnn_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
 
         @atomicStore(bool, &g_connected, false, .release);
         pushMood(.idle);
@@ -393,7 +405,6 @@ fn runSession(
     opus_dec: *opus.Decoder,
     opus_acc: []i16,
     opus_tx: []u8,
-    preroll_buf: []i16,
     rx_buf: []u8,
     pcm_in: []i16,
     ref_in: []i16,
@@ -487,13 +498,8 @@ fn runSession(
     var listening = false;
     var speaking = false;
     var thinking = false;
-    var pipeline_mode = false;
-    var utt_active = false;
-    var utt_speech_frames: u32 = 0;
-    var utt_silence_frames: u32 = 0;
+    var rx_audio_chunks: u32 = 0;
     var thinking_frames: u32 = 0;
-    var preroll_idx: usize = 0;
-    var preroll_count: usize = 0;
     var ptt_pending = false;
     var was_active_speaking = false;
     var silence_frames: u32 = 0;
@@ -517,6 +523,34 @@ fn runSession(
             return;
         }
 
+        // 0. 处理 Web 接口主动发起的文本测试指令（触发服务端直接流式返回语音）
+        if (@atomicRmw(bool, &g_say_pending, .Xchg, false, .acq_rel)) {
+            const say_txt = g_say_buf[0..g_say_len];
+            awake = true;
+            awake_idle_frames = 0;
+            switch (proto) {
+                .xiaozhi => {
+                    const m = std.fmt.bufPrint(
+                        tx_buf,
+                        "{{\"session_id\":\"{s}\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"{s}\"}}",
+                        .{ session_id[0..session_id_len], say_txt },
+                    ) catch "";
+                    if (m.len > 0 and !wsSendText(ws, m)) return;
+                },
+                .realtime => {
+                    const item_msg = std.fmt.bufPrint(
+                        tx_buf,
+                        "{{\"type\":\"conversation.item.create\",\"item\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"{s}\"}}]}}}}",
+                        .{say_txt},
+                    ) catch "";
+                    if (item_msg.len > 0) {
+                        if (!wsSendText(ws, item_msg)) return;
+                        if (!wsSendText(ws, "{\"type\":\"response.create\",\"response\":{\"modalities\":[\"audio\",\"text\"]}}")) return;
+                    }
+                },
+            }
+        }
+
         // 1. 线速排空服务端所有已到达的 WS 消息：
         //    阻塞等待放在 poll_read (4ms) 而非麦克风 I2S，使音频帧、思考流与工具调用到达后 <0.1ms 立即高速排空，彻底消除 TCP 零窗口回压！
         var rx_burst: usize = 0;
@@ -534,19 +568,26 @@ fn runSession(
 
                 const r = esp_transport_read(ws, dst_ptr, max_len, 250);
                 if (r < 0) return;
-                if (r == 0) break; // 控制帧 (PING/PONG) 已由底层内部处理，或读超时
+                const raw_op = esp_transport_ws_get_read_opcode(ws);
+                if (r == 0) {
+                    // raw_op == 0x100 (WS_TRANSPORT_OPCODES_NONE) 表示读超时或底层已自动处理的 PING/PONG；
+                    // 若 raw_op < 0x100 (如 0x00)，则是 gorilla/websocket 大包末尾发出的 0 字节 FIN=1 结束续帧 (0x80 0x00)，必须继续向下触发 FIN 派发！
+                    if ((raw_op & 0x100) != 0) break;
+                }
 
                 const got: usize = @intCast(r);
-                const op = esp_transport_ws_get_read_opcode(ws) & 0x0F;
+                const op = raw_op & 0x0F;
                 if (msg_len == 0 and op != 0) msg_opcode = op;
                 const plen_c = esp_transport_ws_get_read_payload_len(ws);
                 const plen: usize = if (plen_c > r) @intCast(plen_c) else got;
                 frame_rem = plen - got;
 
-                if (use_rx) {
-                    msg_len += got;
-                } else {
-                    msg_overflow = true;
+                if (got > 0) {
+                    if (use_rx) {
+                        msg_len += got;
+                    } else {
+                        msg_overflow = true;
+                    }
                 }
             }
 
@@ -599,7 +640,7 @@ fn runSession(
                                 pcm_out,
                                 &speaking,
                                 &thinking,
-                                &pipeline_mode,
+                                &rx_audio_chunks,
                             ),
                         }
                     }
@@ -621,10 +662,7 @@ fn runSession(
                 ptt_pending = false;
                 awake = true;
                 awake_idle_frames = 0;
-                utt_active = false;
                 thinking = false;
-                preroll_count = 0;
-                preroll_idx = 0;
                 snd.triggerBeep();
                 pushMood(.listening);
                 log.info("按键唤醒进入对话", .{});
@@ -651,10 +689,7 @@ fn runSession(
             if (ptt) {
                 awake = true;
                 awake_idle_frames = 0;
-                utt_active = false;
                 thinking = false;
-                preroll_count = 0;
-                preroll_idx = 0;
                 snd.triggerBeep();
                 pushMood(.listening);
                 log.info("按键唤醒进入对话", .{});
@@ -675,10 +710,7 @@ fn runSession(
                         if (m.matched) {
                             awake = true;
                             awake_idle_frames = 0;
-                            utt_active = false;
                             thinking = false;
-                            preroll_count = 0;
-                            preroll_idx = 0;
                             snd.triggerBeep();
                             pushMood(.listening);
                             const dist_milli: u32 = @intFromFloat(@max(0.0, m.best_dist * 1000.0));
@@ -691,10 +723,7 @@ fn runSession(
                 if (c.triggered) {
                     awake = true;
                     awake_idle_frames = 0;
-                    utt_active = false;
                     thinking = false;
-                    preroll_count = 0;
-                    preroll_idx = 0;
                     snd.triggerBeep();
                     pushMood(.listening);
                     const score_milli: u32 = @intFromFloat(@max(0.0, c.score * 1000.0));
@@ -713,15 +742,14 @@ fn runSession(
 
         // 唤醒状态下若超过 ~25 秒无对话活动，自动回离线待机省流量 (20ms/帧 * 1250 = 25s)
         if (hasAnyWakeWord()) {
-            if (fe.speech or active_speaking or listening or thinking or utt_active) {
+            if (fe.speech or active_speaking or listening or thinking) {
                 awake_idle_frames = 0;
             } else {
                 awake_idle_frames += 1;
                 if (awake_idle_frames >= 1250) {
                     awake = false;
-                    utt_active = false;
                     thinking = false;
-                    preroll_count = 0;
+                    opus_acc_fill = 0;
                     pushMood(.idle);
                     log.info("空闲超时，已退回离线唤醒词待机", .{});
                     continue;
@@ -793,9 +821,8 @@ fn runSession(
                 // 播音期间（含 PSRAM 抖动缓冲与 I2S DMA 尾音排空期）仅在本地跑 AEC + 双讲打断检测，不向 Wi-Fi 发上行包
                 if (active_speaking) {
                     opus_acc_fill = 0;
-                    utt_active = false;
                     thinking = false;
-                    preroll_count = 0;
+                    thinking_frames = 0;
                     if (fe.barge_in or ptt) {
                         log.info("Realtime 检测到说话打断，取消当前回复", .{});
                         snd.abortPlayback();
@@ -809,87 +836,33 @@ fn runSession(
                     }
                 }
 
-                // EchoMe Pipeline (FunASR + LLM + TTS) 低延迟模式：
-                //   1) 180ms 预卷缓冲保留首字起音；
-                //   2) 停顿 ~460ms (含 140ms hangover + 320ms 静音) 立即发 input_audio_buffer.commit，省去服务端 1.3s 静音等待；
-                //   3) 大模型思考与等待 TTS 首包期间屏蔽杂音上传，杜绝呼吸/敲桌杂音误取消正在生成的回复！
-                if (pipeline_mode) {
-                    if (thinking) {
-                        if (ptt) {
+                // 仅在服务端已确认识别到有效语句并下发 response.created 后进入短暂思考态（屏蔽大模型思考期杂音，绝不因环境底噪误锁死）
+                if (thinking) {
+                    if (ptt) {
+                        thinking = false;
+                        thinking_frames = 0;
+                        opus_acc_fill = 0;
+                        pushMood(.listening);
+                        _ = wsSendText(ws, "{\"type\":\"response.cancel\"}");
+                        _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
+                    } else {
+                        thinking_frames += 1;
+                        if (thinking_frames >= 750) { // 15s 兜底恢复
                             thinking = false;
-                            utt_active = true;
-                            utt_speech_frames = 1;
-                            utt_silence_frames = 0;
-                            opus_acc_fill = 0;
+                            thinking_frames = 0;
                             pushMood(.listening);
-                            _ = wsSendText(ws, "{\"type\":\"response.cancel\"}");
-                            _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
-                        } else {
-                            thinking_frames += 1;
-                            if (thinking_frames >= 600) {
-                                thinking = false;
-                                pushMood(.listening);
-                            }
-                            continue;
-                        }
-                    }
-
-                    if (!utt_active) {
-                        if (fe.speech or ptt) {
-                            utt_active = true;
-                            utt_speech_frames = 1;
-                            utt_silence_frames = 0;
-                            opus_acc_fill = 0;
-                            pushMood(.listening);
-
-                            // 先把开口前最多 180ms 的预卷音频一并发出，确保首字辅音零丢失
-                            if (preroll_count > 0) {
-                                const start_slot = (preroll_idx + 9 - preroll_count) % 9;
-                                for (0..preroll_count) |k| {
-                                    const slot = (start_slot + k) % 9;
-                                    const chunk = preroll_buf[slot * 320 .. slot * 320 + 320];
-                                    if (!sendRealtimePcm16k(ws, chunk, opus_acc, &opus_acc_fill, pcm_24k, b64_buf, tx_buf)) return;
-                                }
-                                preroll_count = 0;
-                                preroll_idx = 0;
-                            }
-                            if (!sendRealtimePcm16k(ws, samples, opus_acc, &opus_acc_fill, pcm_24k, b64_buf, tx_buf)) return;
-                        } else if (samples.len == 320) {
-                            @memcpy(preroll_buf[preroll_idx * 320 .. preroll_idx * 320 + 320], samples);
-                            preroll_idx = (preroll_idx + 1) % 9;
-                            if (preroll_count < 9) preroll_count += 1;
                         }
                         continue;
                     }
-
-                    // utt_active: 正在说整句话
-                    if (!sendRealtimePcm16k(ws, samples, opus_acc, &opus_acc_fill, pcm_24k, b64_buf, tx_buf)) return;
-                    if (fe.speech) {
-                        utt_speech_frames += 1;
-                        utt_silence_frames = 0;
-                    } else {
-                        utt_silence_frames += 1;
-                    }
-
-                    if (ptt or utt_silence_frames >= 16) {
-                        utt_active = false;
-                        if (utt_speech_frames < 4 and !ptt) {
-                            // 过滤 <80ms 的敲桌瞬态咔哒声，不触发无意义大模型请求
-                            opus_acc_fill = 0;
-                            _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
-                        } else {
-                            if (!flushRealtimePcm16k(ws, opus_acc, &opus_acc_fill, pcm_24k, b64_buf, tx_buf)) return;
-                            if (!wsSendText(ws, "{\"type\":\"input_audio_buffer.commit\"}")) return;
-                            thinking = true;
-                            thinking_frames = 0;
-                            pushMood(.thinking);
-                        }
-                    }
-                    continue;
                 }
 
-                // 原生全双工 Realtime 模型 (server_vad)：攒满 60ms (960 样本) 连续发送
+                // 对齐 EchoMe 浏览器前端：唤醒后连续平滑上传 60ms 帧，交由后端神经网络 FSMN-VAD + Paraformer 精准断句！
+                // 用户若说完想立刻手动提交，按一下 BOOT 键即可立即发送 commit（不提前锁死 thinking，等 response.created 再切思考态）
                 if (!sendRealtimePcm16k(ws, samples, opus_acc, &opus_acc_fill, pcm_24k, b64_buf, tx_buf)) return;
+                if (ptt) {
+                    if (!flushRealtimePcm16k(ws, opus_acc, &opus_acc_fill, pcm_24k, b64_buf, tx_buf)) return;
+                    if (!wsSendText(ws, "{\"type\":\"input_audio_buffer.commit\"}")) return;
+                }
             },
         }
     }
@@ -1015,29 +988,20 @@ fn handleRealtimeJson(
     pcm_out: []i16,
     speaking: *bool,
     thinking: *bool,
-    pipeline_mode: *bool,
+    rx_audio_chunks: *u32,
 ) void {
     const msg_type = extractJsonStr(json, "type") orelse return;
 
-    if (std.mem.eql(u8, msg_type, "session.updated")) {
-        if (std.mem.indexOf(u8, json, "\"voice_mode\":\"pipeline\"") != null) {
-            pipeline_mode.* = true;
-            log.info("已启用 EchoMe Pipeline 低延迟句尾直提加速", .{});
-        }
-        return;
-    }
-
     if (std.mem.eql(u8, msg_type, "conversation.item.input_audio_transcription.completed")) {
-        const tr = extractJsonStr(json, "transcript") orelse "";
-        if (std.mem.trim(u8, tr, " \r\n\t").len == 0) {
-            thinking.* = false;
-            pushMood(.listening);
+        if (extractJsonStr(json, "transcript")) |tr| {
+            if (tr.len > 0) log.info("用户语音识别: {s}", .{tr});
         }
         return;
     }
 
     if (std.mem.eql(u8, msg_type, "response.created")) {
         thinking.* = true;
+        rx_audio_chunks.* = 0;
         pushMood(.thinking);
         return;
     }
@@ -1081,19 +1045,36 @@ fn handleRealtimeJson(
         pushMood(.speaking);
         if (extractJsonStr(json, "delta")) |b64| {
             const out_bytes = std.mem.sliceAsBytes(pcm_out);
-            const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return;
+            const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch {
+                log.warn("TTS Base64 长度非法: len={d}", .{b64.len});
+                return;
+            };
             if (dec_len <= out_bytes.len and dec_len >= 4) {
-                std.base64.standard.Decoder.decode(out_bytes[0..dec_len], b64) catch return;
+                std.base64.standard.Decoder.decode(out_bytes[0..dec_len], b64) catch {
+                    log.warn("TTS Base64 解码失败: len={d}", .{b64.len});
+                    return;
+                };
+                rx_audio_chunks.* += 1;
+                if (rx_audio_chunks.* == 1) {
+                    log.info("收到首包 TTS 音频 ({d} 字节 24kHz PCM)，开始播音", .{dec_len});
+                }
                 // Realtime / EchoMe 下行固定 24kHz PCM16 -> 原地降采样至 16kHz 播放
                 const samples_24k = pcm_out[0 .. dec_len / 2];
                 const samples_16k = dsp.downsample24kTo16k(samples_24k, pcm_out);
                 playRawPcmBytes(std.mem.sliceAsBytes(samples_16k));
             }
+        } else {
+            log.warn("TTS audio.delta 未提取到 delta 字段 (json_len={d})", .{json.len});
         }
         return;
     }
 
     if (std.mem.eql(u8, msg_type, "response.audio.done") or std.mem.eql(u8, msg_type, "response.done") or std.mem.eql(u8, msg_type, "error")) {
+        if (speaking.* and rx_audio_chunks.* > 0) {
+            log.info("本轮 TTS 音频接收完成 (共 {d} 包)", .{rx_audio_chunks.*});
+        } else if (thinking.*) {
+            pushMood(.listening);
+        }
         thinking.* = false;
         speaking.* = false;
         if (g_audio) |snd| snd.finishPlaybackTurn();

@@ -239,7 +239,7 @@ pub const Audio = struct {
     /// 启动独立流式播音 + 提示音后台线程（绑定到 Core 1，独占 I2S TX 避免并发写冲突）
     pub fn startBeepWorker(self: *Audio) !void {
         beep_audio_ptr = self;
-        _ = try idf.rtos.Task.createPinnedToCore(audioTxWorkerTask, "zig_play", 4096, null, 3, 1);
+        _ = try idf.rtos.Task.createPinnedToCore(audioTxWorkerTask, "zig_play", 8192, null, 3, 1);
     }
 
     fn playToneDirect(self: *Audio, freq_hz: f32, duration_ms: u32, amplitude: f32) !void {
@@ -390,13 +390,17 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
         }
 
         const n = @min(chunk.len, avail);
-        const scale: i32 = @min(config.settings.volume, 100);
-        if (scale == 0) {
+        const ui_vol: i32 = @min(config.settings.volume, 100);
+        if (ui_vol == 0) {
             @memset(chunk[0..n], 0);
         } else {
+            // MAX98357A 默认硬件增益 +9dB (2.82x) / +12dB (3.98x)，输入超过 ±11620 (-9dBFS) 即撞满 3.3V 轨削波失真并拉垮 LDO；
+            // 将 UI 0..100% 精准线性映射到 0..36% 不削波满摆幅区间并加 ±11500 软限幅，满音量也清晰洪亮且永不掉电复位！
+            const hw_scale: i32 = @max(1, @divTrunc(ui_vol * 36, 100));
             for (0..n) |i| {
                 const s: i32 = ring[(r +% i) & play_ring_mask];
-                chunk[i] = @intCast(@divTrunc(s * scale, 100));
+                const scaled = std.math.clamp(@divTrunc(s * hw_scale, 100), -11500, 11500);
+                chunk[i] = @intCast(scaled);
             }
         }
         r +%= n;
@@ -406,7 +410,9 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
             tail_hold_ticks = 22; // 220ms 保持 active_speaking，防止 DMA 尾音回灌麦克风
             @atomicStore(bool, &g_play_active, true, .release);
             g_ref_ring.push(chunk[0..n]);
-            snd.playPcm(chunk[0..n]) catch {};
+            snd.playPcm(chunk[0..n]) catch |err| {
+                std.log.scoped(.audio).warn("I2S 喇叭写入异常: {s}", .{@errorName(err)});
+            };
         }
     }
 }
