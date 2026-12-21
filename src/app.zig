@@ -41,8 +41,8 @@ fn run() !void {
     }
     config.loadAll();
 
-    // 2. 使用 PSRAM / 内部堆分配 240x240 RGB565 帧缓冲 (115 KB)
-    var heap = idf.heap.HeapCapsAllocator.init(.{ .@"8bit" = true });
+    // 2. 强制从 8MB Octal PSRAM 分配 240x240 RGB565 帧缓冲 (115 KB)，把宝贵的内部 SRAM 全留给 Wi-Fi / BLE / DMA
+    var heap = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
     const allocator = heap.allocator();
     const fb = try allocator.alloc(u16, st7789.pixel_count);
     defer allocator.free(fb);

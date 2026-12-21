@@ -167,8 +167,8 @@ fn parseWsUrl(raw: []const u8) ?ParsedUrl {
 // ======================== 主任务循环 ========================
 
 fn voiceTask(_: ?*anyopaque) callconv(.c) void {
-    // 使用 PSRAM 分配大缓冲，不占用内部 SRAM 和任务栈
-    var heap = idf.heap.HeapCapsAllocator.init(.{ .@"8bit" = true });
+    // 强制从 8MB Octal PSRAM 分配语音/Opus/DSP/KWS 大缓冲 (~110 KB)，绝不挤占内部 SRAM（留给 Wi-Fi/BLE/TLS）
+    var heap = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
     const alloc = heap.allocator();
 
     const rx_buf = alloc.alloc(u8, 24576) catch return;
