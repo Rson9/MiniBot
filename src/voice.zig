@@ -174,6 +174,8 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     defer alloc.free(pcm_in);
     const ref_in = alloc.alloc(i16, 960) catch return; // 60ms 喇叭参考波形
     defer alloc.free(ref_in);
+    const pcm_24k = alloc.alloc(i16, 1440) catch return; // 60ms @ 24kHz (Realtime 上行重采样缓冲)
+    defer alloc.free(pcm_24k);
     const b64_buf = alloc.alloc(u8, 4096) catch return;
     defer alloc.free(b64_buf);
     const tx_buf = alloc.alloc(u8, 4608) catch return;
@@ -217,7 +219,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
         const proto = config.settings.server_proto;
         log.info("正在连接语音服务 ({s}): {s}", .{ @tagName(proto), config.settings.serverUrl() });
 
-        runSession(proto, &url, frontend, detector, cnn_det, rx_buf, pcm_in, ref_in, b64_buf, tx_buf, pcm_out);
+        runSession(proto, &url, frontend, detector, cnn_det, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
 
         @atomicStore(bool, &g_connected, false, .release);
         pushMood(.idle);
@@ -370,6 +372,7 @@ fn runSession(
     rx_buf: []u8,
     pcm_in: []i16,
     ref_in: []i16,
+    pcm_24k: []i16,
     b64_buf: []u8,
     tx_buf: []u8,
     pcm_out: []i16,
@@ -646,8 +649,9 @@ fn runSession(
                     if (!wsSendText(ws, "{\"type\":\"response.cancel\"}")) return;
                 }
 
-                // 全双工流式上行经过 AEC 回声消除和降噪的干净 PCM16
-                const bytes = std.mem.sliceAsBytes(samples);
+                // 全双工流式上行：经过 AEC 回声消除和降噪的 16kHz PCM16 上采样至 24kHz（兼容 OpenAI Realtime / EchoMe）
+                const up24 = dsp.upsample16kTo24k(samples, pcm_24k);
+                const bytes = std.mem.sliceAsBytes(up24);
                 const encoded = std.base64.standard.Encoder.encode(b64_buf, bytes);
                 const msg = std.fmt.bufPrint(
                     tx_buf,
@@ -734,9 +738,12 @@ fn handleRealtimeJson(json: []const u8, pcm_out: []i16, speaking: *bool) void {
         if (extractJsonStr(json, "delta")) |b64| {
             const out_bytes = std.mem.sliceAsBytes(pcm_out);
             const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return;
-            if (dec_len <= out_bytes.len) {
+            if (dec_len <= out_bytes.len and dec_len >= 4) {
                 std.base64.standard.Decoder.decode(out_bytes[0..dec_len], b64) catch return;
-                playRawPcmBytes(out_bytes[0..dec_len]);
+                // Realtime / EchoMe 下行固定 24kHz PCM16 -> 原地降采样至 16kHz 播放
+                const samples_24k = pcm_out[0 .. dec_len / 2];
+                const samples_16k = dsp.downsample24kTo16k(samples_24k, pcm_out);
+                playRawPcmBytes(std.mem.sliceAsBytes(samples_16k));
             }
         }
         return;

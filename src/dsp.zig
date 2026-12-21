@@ -327,3 +327,53 @@ test "AudioFrontEnd detects speech over ambient noise and ignores silence" {
     const r2 = fe.process(&mic, &ref);
     try std.testing.expect(r2.speech);
 }
+
+// ======================== 16kHz <-> 24kHz 纯整数线性重采样 ========================
+
+/// 将 16kHz mono PCM16 上采样至 24kHz (精确 2:3 比例，用于 OpenAI Realtime / EchoMe 上行)
+pub fn upsample16kTo24k(in_16k: []const i16, out_24k: []i16) []i16 {
+    const out_len = @min((in_16k.len * 3) / 2, out_24k.len);
+    if (in_16k.len == 0 or out_len == 0) return out_24k[0..0];
+
+    var oi: usize = 0;
+    var ii: usize = 0;
+    while (oi < out_len and ii < in_16k.len) {
+        const s0: i32 = in_16k[ii];
+        const s1: i32 = in_16k[@min(ii + 1, in_16k.len - 1)];
+        const s2: i32 = in_16k[@min(ii + 2, in_16k.len - 1)];
+
+        out_24k[oi] = @intCast(s0);
+        oi += 1;
+        if (oi < out_len) {
+            out_24k[oi] = @intCast(@divTrunc(s0 + 2 * s1, 3));
+            oi += 1;
+        }
+        if (oi < out_len) {
+            out_24k[oi] = @intCast(@divTrunc(2 * s1 + s2, 3));
+            oi += 1;
+        }
+        ii += 2;
+    }
+    return out_24k[0..oi];
+}
+
+/// 将 24kHz mono PCM16 降采样至 16kHz (精确 3:2 比例，支持原地复用同一缓冲区，用于 Realtime / EchoMe 下行)
+pub fn downsample24kTo16k(in_24k: []const i16, out_16k: []i16) []i16 {
+    const out_len = @min((in_24k.len * 2) / 3, out_16k.len);
+    if (in_24k.len == 0 or out_len == 0) return out_16k[0..0];
+
+    var oi: usize = 0;
+    var ii: usize = 0;
+    while (oi < out_len and ii < in_24k.len) {
+        out_16k[oi] = in_24k[ii];
+        oi += 1;
+        if (oi < out_len) {
+            const a: i32 = in_24k[@min(ii + 1, in_24k.len - 1)];
+            const b: i32 = in_24k[@min(ii + 2, in_24k.len - 1)];
+            out_16k[oi] = @intCast(@divTrunc(a + b, 2));
+            oi += 1;
+        }
+        ii += 3;
+    }
+    return out_16k[0..oi];
+}
