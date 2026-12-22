@@ -95,7 +95,7 @@ pub fn build(b: *std.Build) void {
 
     // 5. `zig build preview` 本机软件测试：直接渲染 5 种桌宠表情到 zig-out/pet_preview.bmp
     const pet_face_mod = b.createModule(.{
-        .root_source_file = b.path("src/pet_face.zig"),
+        .root_source_file = b.path("src/ui/pet_face.zig"),
     });
     const preview_exe = b.addExecutable(.{
         .name = "preview_face",

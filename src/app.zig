@@ -8,17 +8,18 @@ const hal_sys = @import("hal/sys.zig");
 const board = @import("board.zig");
 const os = @import("os.zig");
 const gpio = @import("hal/gpio.zig");
-const st7789 = @import("st7789.zig");
-const pet_face = @import("pet_face.zig");
-const ir = @import("ir.zig");
-const audio = @import("audio.zig");
-const kv = @import("kv.zig");
-const config = @import("config.zig");
-const wifi = @import("wifi.zig");
-const ble = @import("ble.zig");
-const web = @import("web.zig");
-const mdns = @import("mdns.zig");
-const voice = @import("voice.zig");
+const st7789 = @import("drivers/st7789.zig");
+const pet_face = @import("ui/pet_face.zig");
+const ir = @import("drivers/ir.zig");
+const audio = @import("drivers/audio.zig");
+const kv = @import("storage/kv.zig");
+const config = @import("storage/config.zig");
+const wifi = @import("net/wifi.zig");
+const ble = @import("net/ble.zig");
+const web = @import("web/server.zig");
+const mdns = @import("net/mdns.zig");
+const net = @import("net/stack.zig");
+const voice = @import("voice/client.zig");
 
 comptime {
     @export(&appMain, .{ .name = "app_main" });
@@ -231,7 +232,7 @@ fn run() !void {
         // 刚连上家庭 Wi-Fi：切开心表情、广播 mDNS (minibot.local) 并经由 BLE 实时推送局域网 IP，5 秒后自动退出 BLE 配网
         if (wifi.takeJustConnected()) {
             face.mood = .happy;
-            mdns.announce();
+            net.sendMdnsAnnounce();
             ble.notifyStatus();
             if (ble.isProvisioning()) ble_prov_close_countdown = 150;
         }

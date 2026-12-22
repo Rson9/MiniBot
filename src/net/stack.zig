@@ -8,114 +8,21 @@ const os = @import("../os.zig");
 const hal_rng = @import("../hal/rng.zig");
 const idf = @import("../idf_min.zig");
 const proto = @import("proto.zig");
+const l2 = @import("l2.zig");
 const dhcp_dns = @import("dhcp_dns.zig");
 const tcp = @import("tcp.zig");
-const mdns = @import("../mdns.zig");
+const mdns = @import("mdns.zig");
 
 const is_esp = builtin.os.tag == .freestanding;
 const log = std.log.scoped(.net);
-
-// ======================== ESP-IDF Wi-Fi L2 原始帧 C ABI ========================
-
-const wifi_if_sta: c_int = 0;
-
-const WifiRxCb = *const fn (buffer: ?*anyopaque, len: u16, eb: ?*anyopaque) callconv(.c) c_int;
-
-const esp_l2 = if (is_esp) struct {
-    extern fn esp_wifi_internal_reg_rxcb(ifx: c_int, cb: ?WifiRxCb) c_int;
-    extern fn esp_wifi_internal_free_rx_buffer(eb: ?*anyopaque) void;
-    extern fn esp_wifi_internal_tx(ifx: c_int, buffer: *anyopaque, len: u16) c_int;
-    extern fn esp_wifi_internal_set_sta_ip() c_int;
-} else struct {};
-
-fn nowMs() u32 {
-    return os.nowMs();
-}
-
-fn randU32() u32 {
-    return hal_rng.nextU32();
-}
-
-// ======================== 跨任务轻量原子锁 ========================
-
+const nowMs = os.nowMs;
+const randU32 = hal_rng.nextU32;
 var g_lock: os.SpinLock = .{};
-
 inline fn lock() void {
     g_lock.lock();
 }
-
 inline fn unlock() void {
     g_lock.unlock();
-}
-
-// ======================== L2 RX 环形队列 (Wi-Fi ISR/Task -> zig_net) ========================
-
-const rx_ring_cap: usize = 16; // 16 × 1536B = 24 KB (位于 PSRAM)
-const rx_ring_mask: usize = rx_ring_cap - 1;
-
-const RxSlot = struct {
-    len: u16 = 0,
-    data: [proto.max_frame_len]u8 = undefined,
-};
-
-var g_rx_ring: ?[]RxSlot = null;
-var g_rx_w: usize = 0;
-var g_rx_r: usize = 0;
-
-/// Wi-Fi 底层每收到一帧 802.3 以太网帧即回调此处：零分配拷贝进无锁环并立即释放 eb
-fn wifiRxCallback(buffer: ?*anyopaque, len: u16, eb: ?*anyopaque) callconv(.c) c_int {
-    defer if (is_esp and eb != null) esp_l2.esp_wifi_internal_free_rx_buffer(eb);
-    const ptr = buffer orelse return 0;
-    const ring = g_rx_ring orelse return 0;
-    if (len < proto.eth_hdr_len or len > proto.max_frame_len) return 0;
-
-    const w = @atomicLoad(usize, &g_rx_w, .monotonic);
-    const r = @atomicLoad(usize, &g_rx_r, .acquire);
-    if ((w -% r) < rx_ring_cap) {
-        const slot = &ring[w & rx_ring_mask];
-        const src: [*]const u8 = @ptrCast(ptr);
-        @memcpy(slot.data[0..len], src[0..len]);
-        slot.len = len;
-        @atomicStore(usize, &g_rx_w, w +% 1, .release);
-    }
-    return 0;
-}
-
-fn sendRawFrame(frame: []const u8) void {
-    if (!is_esp or frame.len == 0 or frame.len > proto.max_frame_len) return;
-    var tmp: [proto.max_frame_len]u8 = undefined;
-    @memcpy(tmp[0..frame.len], frame);
-    _ = esp_l2.esp_wifi_internal_tx(wifi_if_sta, &tmp, @intCast(frame.len));
-}
-
-// ======================== ARP 缓存表 (8 槽) ========================
-
-const ArpEntry = struct {
-    valid: bool = false,
-    ip: [4]u8 = proto.zero_ip,
-    mac: [6]u8 = proto.zero_mac,
-};
-
-var g_arp: [8]ArpEntry = @splat(.{});
-var g_arp_next: usize = 0;
-
-fn arpPut(ip: [4]u8, mac: [6]u8) void {
-    if (std.mem.eql(u8, &ip, &proto.zero_ip)) return;
-    for (&g_arp) |*e| {
-        if (e.valid and std.mem.eql(u8, &e.ip, &ip)) {
-            e.mac = mac;
-            return;
-        }
-    }
-    g_arp[g_arp_next] = .{ .valid = true, .ip = ip, .mac = mac };
-    g_arp_next = (g_arp_next + 1) % g_arp.len;
-}
-
-fn arpLookup(ip: [4]u8) ?[6]u8 {
-    for (&g_arp) |*e| {
-        if (e.valid and std.mem.eql(u8, &e.ip, &ip)) return e.mac;
-    }
-    return null;
 }
 
 // ======================== 协议栈全局状态 ========================
@@ -155,14 +62,14 @@ fn nextHopIp(dst_ip: [4]u8) [4]u8 {
 fn sendArpRequest(target_ip: [4]u8) void {
     var frame: [64]u8 = undefined;
     const n = proto.buildArpFrame(&frame, 1, g_mac, g_lease.ip, proto.zero_mac, target_ip);
-    sendRawFrame(frame[0..n]);
+    l2.sendRawFrame(frame[0..n]);
 }
 
 /// 供 tcp.Engine 回调：封装 IPv4 + Ethernet 并发送 TCP 段（若目标 MAC 未解析则先发 ARP）
 fn tcpTxCallback(_: ?*anyopaque, dst_ip: [4]u8, seg: []const u8) void {
     if (!g_link_up or g_dhcp_state != .bound) return;
     const hop = nextHopIp(dst_ip);
-    const dst_mac = arpLookup(hop) orelse {
+    const dst_mac = l2.arpLookup(hop) orelse {
         sendArpRequest(hop);
         return;
     };
@@ -174,7 +81,7 @@ fn tcpTxCallback(_: ?*anyopaque, dst_ip: [4]u8, seg: []const u8) void {
     proto.writeEthHeader(&frame, dst_mac, g_mac, proto.eth_type_ipv4);
     proto.writeIpv4Header(frame[proto.eth_hdr_len..], nextIpId(), 64, proto.ip_proto_tcp, g_lease.ip, dst_ip, seg.len);
     @memcpy(frame[proto.eth_hdr_len + proto.ipv4_hdr_len .. total], seg);
-    sendRawFrame(frame[0..total]);
+    l2.sendRawFrame(frame[0..total]);
 }
 
 fn sendUdp(dst_ip: [4]u8, src_port: u16, dst_port: u16, payload: []const u8, ttl: u8) void {
@@ -184,7 +91,7 @@ fn sendUdp(dst_ip: [4]u8, src_port: u16, dst_port: u16, payload: []const u8, ttl
         proto.multicastMac(dst_ip)
     else blk: {
         const hop = nextHopIp(dst_ip);
-        break :blk arpLookup(hop) orelse {
+        break :blk l2.arpLookup(hop) orelse {
             sendArpRequest(hop);
             return;
         };
@@ -193,7 +100,7 @@ fn sendUdp(dst_ip: [4]u8, src_port: u16, dst_port: u16, payload: []const u8, ttl
     const src_ip = if (g_dhcp_state == .bound) g_lease.ip else proto.zero_ip;
     var frame: [proto.max_frame_len]u8 = undefined;
     if (proto.buildUdpFrame(&frame, dst_mac, g_mac, nextIpId(), ttl, src_ip, dst_ip, src_port, dst_port, payload)) |n| {
-        sendRawFrame(frame[0..n]);
+        l2.sendRawFrame(frame[0..n]);
     }
 }
 
@@ -206,12 +113,11 @@ pub fn init(mac: [6]u8, got_ip_cb: *const fn (ip: [4]u8) void) !void {
 
     if (is_esp) {
         const alloc = idf.PsramAllocator.allocator();
-        g_rx_ring = try alloc.alloc(RxSlot, rx_ring_cap);
+        try l2.init(alloc);
         const tcp_pool = try alloc.alloc(u8, tcp.max_conns * tcp_rx_per_conn);
         g_tcp.attachRxBuffers(tcp_pool, tcp_rx_per_conn);
         g_tcp.tx_fn = tcpTxCallback;
 
-        _ = esp_l2.esp_wifi_internal_reg_rxcb(wifi_if_sta, wifiRxCallback);
         try os.spawnPinned(netTask, "zig_net", 8192, 4, .core0);
     }
     g_started = true;
@@ -226,7 +132,7 @@ pub fn onLinkUp() void {
     defer unlock();
     g_link_up = true;
     g_lease = .{};
-    g_arp = @splat(.{});
+    l2.arpClear();
     g_dhcp_state = .selecting;
     g_dhcp_xid = randU32();
     g_dhcp_last_ms = 0; // 触发 netTask 立即发送首包 DHCPDISCOVER
@@ -321,11 +227,11 @@ pub fn tcpConnect(dst_ip: [4]u8, dst_port: u16, timeout_ms: u32) !usize {
 
     // 预解析下一跳 MAC（避免首包 SYN 因 ARP 未就绪丢失等待 400ms）
     const hop = nextHopIp(dst_ip);
-    if (arpLookup(hop) == null) {
+    if (l2.arpLookup(hop) == null) {
         var arp_wait: u32 = 0;
         while (arp_wait < 1200) : (arp_wait += 20) {
             if ((arp_wait % 200) == 0) sendArpRequest(hop);
-            if (arpLookup(hop) != null) break;
+            if (l2.arpLookup(hop) != null) break;
             if (is_esp) os.sleepMs(20);
         }
     }
@@ -418,21 +324,12 @@ fn netTask(_: ?*anyopaque) callconv(.c) void {
 
     while (true) {
         var processed: usize = 0;
-        if (g_rx_ring) |ring| {
-            while (processed < 32) : (processed += 1) {
-                const r = @atomicLoad(usize, &g_rx_r, .monotonic);
-                const w = @atomicLoad(usize, &g_rx_w, .acquire);
-                if (r == w) break;
-
-                const slot = &ring[r & rx_ring_mask];
-                const frame = slot.data[0..slot.len];
-
-                lock();
-                handleRxFrame(frame, nowMs());
-                unlock();
-
-                @atomicStore(usize, &g_rx_r, r +% 1, .release);
-            }
+        while (processed < 32) : (processed += 1) {
+            const frame = l2.peekRx() orelse break;
+            lock();
+            handleRxFrame(frame, nowMs());
+            unlock();
+            l2.popRx();
         }
 
         const now = nowMs();
@@ -491,12 +388,12 @@ fn handleArp(pkt: []const u8) void {
     const sender_ip = pkt[14..18][0..4].*;
     const target_ip = pkt[24..28][0..4].*;
 
-    arpPut(sender_ip, sender_mac);
+    l2.arpPut(sender_ip, sender_mac);
 
     if (op == 1 and g_dhcp_state == .bound and std.mem.eql(u8, &target_ip, &g_lease.ip)) {
         var reply: [64]u8 = undefined;
         const n = proto.buildArpFrame(&reply, 2, g_mac, g_lease.ip, sender_mac, sender_ip);
-        sendRawFrame(reply[0..n]);
+        l2.sendRawFrame(reply[0..n]);
     }
 }
 
@@ -514,7 +411,7 @@ fn handleIpv4(src_mac: [6]u8, pkt: []const u8, now: u32) void {
 
     // 顺手学习局域网同网段源 MAC，省掉后续 ARP
     if (g_dhcp_state == .bound and proto.isSameSubnet(src_ip, g_lease.ip, g_lease.netmask)) {
-        arpPut(src_ip, src_mac);
+        l2.arpPut(src_ip, src_mac);
     }
 
     switch (ip_proto) {
@@ -522,7 +419,7 @@ fn handleIpv4(src_mac: [6]u8, pkt: []const u8, now: u32) void {
             if (g_dhcp_state == .bound and std.mem.eql(u8, &dst_ip, &g_lease.ip)) {
                 var reply: [proto.max_frame_len]u8 = undefined;
                 if (proto.buildIcmpEchoReply(&reply, src_mac, g_mac, nextIpId(), g_lease.ip, src_ip, body)) |n| {
-                    sendRawFrame(reply[0..n]);
+                    l2.sendRawFrame(reply[0..n]);
                 }
             }
         },
@@ -559,7 +456,7 @@ fn handleUdp(src_ip: [4]u8, dst_ip: [4]u8, pkt: []const u8, now: u32) void {
                 g_lease = rep.lease;
                 g_tcp.local_ip = g_lease.ip;
                 @atomicStore(DhcpState, &g_dhcp_state, .bound, .release);
-                if (is_esp) _ = esp_l2.esp_wifi_internal_set_sta_ip();
+                l2.notifyGotIp();
                 log.info("DHCP 获取 IP 成功: {d}.{d}.{d}.{d} (GW {d}.{d}.{d}.{d}, DNS {d}.{d}.{d}.{d})", .{
                     g_lease.ip[0],      g_lease.ip[1],      g_lease.ip[2],      g_lease.ip[3],
                     g_lease.gateway[0], g_lease.gateway[1], g_lease.gateway[2], g_lease.gateway[3],
@@ -568,7 +465,7 @@ fn handleUdp(src_ip: [4]u8, dst_ip: [4]u8, pkt: []const u8, now: u32) void {
                 // 发送 Gratuitous ARP + 主动解析网关 MAC + mDNS 免费通告
                 var garp: [64]u8 = undefined;
                 const gn = proto.buildArpFrame(&garp, 1, g_mac, g_lease.ip, proto.zero_mac, g_lease.ip);
-                sendRawFrame(garp[0..gn]);
+                l2.sendRawFrame(garp[0..gn]);
                 sendArpRequest(g_lease.gateway);
                 sendMdnsAnnounce();
                 if (g_got_ip_cb) |cb| cb(g_lease.ip);
