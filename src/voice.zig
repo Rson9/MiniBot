@@ -113,7 +113,7 @@ pub fn takePendingMood() ?pet_face.Mood {
 }
 
 fn pushMood(m: pet_face.Mood) void {
-    @atomicStore(u8, &g_pending_mood, @intFromEnum(m), .release);
+    @atomicStore(u8, &g_pending_mood, @backingInt(m), .release);
 }
 
 /// 启动后台双协议语音客户端任务
@@ -441,32 +441,36 @@ fn runSession(
 
     esp_transport_ws_set_path(ws, url.pathZ());
 
-    // 组装不同协议的 HTTP Upgrade Headers
+    // 组装不同协议的 HTTP Upgrade Headers（统一附带 STA MAC 作为 Device-Id，供 EchoMe 硬件设备管理与单会话绑定）
     var hdr_buf: [512]u8 = @splat(0);
+    var mac: [6]u8 = @splat(0);
+    _ = sys.esp_wifi_get_mac(sys.WIFI_IF_STA, &mac);
     const token = config.settings.serverToken();
     const hdr_str: []const u8 = switch (proto) {
-        .xiaozhi => blk: {
-            var mac: [6]u8 = @splat(0);
-            _ = sys.esp_wifi_get_mac(sys.WIFI_IF_STA, &mac);
-            break :blk if (token.len > 0)
-                std.fmt.bufPrint(
-                    &hdr_buf,
-                    "Protocol-Version: 1\r\nDevice-Id: {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\nClient-Id: minibot\r\nAuthorization: Bearer {s}\r\n",
-                    .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], token },
-                ) catch ""
-            else
-                std.fmt.bufPrint(
-                    &hdr_buf,
-                    "Protocol-Version: 1\r\nDevice-Id: {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\nClient-Id: minibot\r\n",
-                    .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5] },
-                ) catch "";
-        },
-        .realtime => blk: {
-            break :blk if (token.len > 0)
-                std.fmt.bufPrint(&hdr_buf, "Authorization: Bearer {s}\r\nOpenAI-Beta: realtime=v1\r\n", .{token}) catch ""
-            else
-                std.fmt.bufPrint(&hdr_buf, "OpenAI-Beta: realtime=v1\r\n", .{}) catch "";
-        },
+        .xiaozhi => if (token.len > 0)
+            std.fmt.bufPrint(
+                &hdr_buf,
+                "Protocol-Version: 1\r\nDevice-Id: {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\nClient-Id: minibot\r\nAuthorization: Bearer {s}\r\n",
+                .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], token },
+            ) catch ""
+        else
+            std.fmt.bufPrint(
+                &hdr_buf,
+                "Protocol-Version: 1\r\nDevice-Id: {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\nClient-Id: minibot\r\n",
+                .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5] },
+            ) catch "",
+        .realtime => if (token.len > 0)
+            std.fmt.bufPrint(
+                &hdr_buf,
+                "Authorization: Bearer {s}\r\nOpenAI-Beta: realtime=v1\r\nDevice-Id: {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\n",
+                .{ token, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5] },
+            ) catch ""
+        else
+            std.fmt.bufPrint(
+                &hdr_buf,
+                "OpenAI-Beta: realtime=v1\r\nDevice-Id: {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\n",
+                .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5] },
+            ) catch "",
     };
     if (hdr_str.len > 0) {
         hdr_buf[hdr_str.len] = 0;
