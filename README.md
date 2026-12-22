@@ -5,84 +5,84 @@
 ![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v6.1.1-2563EB?style=flat-square)
 ![License](https://img.shields.io/badge/License-Apache--2.0-10B981?style=flat-square)
 
-专为 **ESP32-S3-N16R8**（16MB Flash + 8MB Octal PSRAM）打造的 **100% 纯 Zig** 智能家居 AI 语音桌宠固件。
+专为 **ESP32-S3-N16R8**（16MB Flash + 8MB Octal PSRAM）打造的 **纯 Zig 极简底座** 智能家居 AI 语音桌宠固件。
 
-零 CMake、零 Kconfig、零 `.c`/`.h` 应用代码，日常修改 **~2 秒编译出固件**。
+零 CMake、零 Kconfig、零 LwIP、零 `esp_driver_i2s` / `esp_http_server` / `esp_transport` / NVS 应用层依赖，实机压缩固件仅 **1.05 MB**，全仓 `src/**/*.zig` 严格控制在 **≤ 500 行/文件**，日常增量编译 **~2 秒出固件**。
+
+📖 **在线文档与浏览器蓝牙配网**：[minibot-docs.pages.dev](https://minibot-docs.pages.dev/) ｜ [一键 BLE 配网页](https://minibot-docs.pages.dev/setup.html)
 
 ---
 
 ## 核心特性
 
-- **极简纯 Zig 架构**：全部业务代码、裸机外设驱动与构建工具均使用纯 Zig 编写，底层复用预编译 ESP-IDF 静态库（`libs/esp32s3/`）。
-- **自研纯 Zig 裸机外设 HAL（`src/hal/`）**：直接操作 ESP32-S3 寄存器实现 GPIO、40MHz SPI2 彩屏、LEDC 5kHz 无频闪背光调光与 38kHz RMT 红外收发。
-- **程序化动态表情引擎（`src/pet_face.zig`）**：黑白极简几何大眼，内置 9 种表情与平滑插值变形（Lerp）、眨眼与呼吸动效，零图片素材体积，支持本机导出 GIF 预览。
-- **双协议 AI 语音客户端（`src/voice.zig`）**：基于 `esp_transport_ws` + mbedTLS 原生支持 `ws://` / `wss://`，内置 **小智协议（Xiaozhi WebSocket）** 与 **OpenAI Realtime** 双协议，支持表情联动、红外指令执行与热重连。
-- **万能红外家电协议库（`src/ir.zig`）**：
-  - **空调全状态协议（开关 / 模式 / 16~30°C / 风速 / 扫风）**：格力、美的 / 华凌、海尔、小米、奥克斯、大金
-  - **主流电视**：小米、海信、TCL、创维、华为、三星、索尼、LG
-  - **主流风扇**：美的、格力、艾美特、先锋、小米
-- **内嵌智能家居风 Web 控制台（`src/web.zig` + `src/web_ui.html`）**：
-  - 首次开机或长按 `BOOT` 键 3 秒自动开启 **`MiniBot-Setup`** 热点 + Captive Portal 弹窗配网
-  - 扫描附近 2.4GHz Wi-Fi、无频闪亮度与异步音量调节（延迟落盘保护 Flash）、蓝牙开关、红外家电绑定与测试、语音服务协议配置、设备重启与恢复出厂
-- **I2S 双通道音频 & BLE 蓝牙**：支持 ICS-43434 / INMP441 麦克风 + MAX98357A 功放（独立后台任务异步提示音、实时音量缩放），支持 NimBLE 广播（`MiniBot`）。
+- **纯 Zig 裸机外设 HAL（`src/hal/`）**：直接操作 ESP32-S3 寄存器实现 GPIO、40MHz SPI2 彩屏、LEDC 5kHz 无频闪背光调光、38kHz RMT 红外收发、**裸机 I2S0 RX + I2S1 TX + GDMA CH0 双通道音频**、硬件 TRNG 与 Systimer。
+- **纯 Zig 极简网络协议栈（`src/net/`）**：直连 Wi-Fi 原始二层帧，自研 Ethernet II / ARP / IPv4 / ICMP / UDP / DHCP / DNS / **RFC 6762 mDNS (`minibot.local`)** / **TCP（32KB PSRAM 窗口 + 乱序重组 + 事件唤醒）** / **RFC 8446 TLS 1.3（优先 ChaCha20-Poly1305）** / **RFC 6455 WebSocket**，彻底剥离 LwIP 与 `esp_netif`。
+- **端侧自研 AI 音频引擎（`src/audio/`）**：
+  - **Tiny-VAD + 双通道 DTD（`vad_dtd.zig` + `vad_dtd.bin`，5.5 KB INT8）**：自研空洞 1D DS-CNN，同时比对麦克风与喇叭参考 Log-Mel 频谱，单次推理 `< 0.6ms`，支持长故事零自打断与随时开口打断，附完整训练脚本（`tools/train_vad_dtd.py`）。
+  - **离线唤醒词双引擎**：内置 4 KB INT8 1D DS-CNN（`MiniBot`，60ms 滑窗快响应）+ 支持在 Web 控制台录 3 遍任意中/英/方言自定义唤醒词（MFCC + DTW）。
+  - **声学前端（`dsp.zig`）**：HPF 去直流 + 160ms 对齐 `RefRing` + NLMS 回声消除。
+- **双协议 AI 语音客户端（`src/voice/`）**：基于纯 Zig TLS 1.3 + WebSocket 支持 `ws://` / `wss://`，内置 **小智协议（Xiaozhi WebSocket + MCP）** 与 **OpenAI Realtime（24kHz PCM16 + 原生 Function Calling）**，支持表情联动、红外指令执行与热重连。
+- **商业同款纯 BLE 配网 & 安全加固（`src/storage/` + `src/web/`）**：
+  - 首次开机或长按 `BOOT` 键 3 秒自动开启 3 分钟 BLE 配网窗口，浏览器打开 [setup.html](https://minibot-docs.pages.dev/setup.html) 即可扫码/扫描附近 Wi-Fi 配网；
+  - 局域网访问 `http://minibot.local/`，强制 **6 位随机 Web PIN 鉴权**，支持 TLS 证书指纹 Pinning；
+  - 纯 Zig **2×12KB A/B 双区掉电安全 Flash KV**，Wi-Fi 密码与 API Token 经 **eFuse 硬件密钥 + ChaCha20-Poly1305** 密文落盘。
+- **程序化动态表情 & 万能红外库**：黑白极简几何大眼（9 种表情 + 平滑 Lerp），支持格力/美的/海尔/小米/奥克斯/大金等主流空调、电视与风扇红外控制。
 
 ---
 
 ## 目录结构
 
 ```text
-├── build.zig           # 纯 Zig 构建、烧录、预览与 SDK 同步脚本
+├── build.zig                # 纯 Zig 构建、烧录、预览与 SDK 同步脚本
+├── docs/                    # VitePress 文档站与浏览器 Web Bluetooth 配网页 (setup.html)
 ├── src/
-│   ├── app.zig         # 主循环（30 FPS 表情、按键/触摸、业务调度）
-│   ├── board.zig       # ESP32-S3-N16R8 引脚与硬件参数总表
-│   ├── hal/            # 自研纯 Zig 裸机外设驱动 (gpio / spi / rmt)
-│   ├── st7789.zig      # 1.54 寸 240x240 彩屏 + LEDC PWM 调光
-│   ├── pet_face.zig    # 纯 Zig 程序化动态表情渲染引擎
-│   ├── audio.zig       # I2S 双总线录音/播音 + 异步提示音 + AEC 参考通道
-│   ├── dsp.zig         # 纯 Zig 声学前端 (HPF 去直流 / NLMS 回声消除 / 双讲打断 / 自适应降噪 VAD)
-│   ├── kws.zig         # 纯 Zig 离线自定义唤醒词引擎 (512-FFT MFCC + 带宽约束余弦 DTW)
-│   ├── kws_cnn.zig     # 纯 Zig 内置唤醒词 1D DS-CNN 推理引擎 (<1.5ms)
-│   ├── models/         # 独立二进制唤醒词模型资产 (minibot.kws, ~4KB)
-│   ├── ir.zig          # 红外收发与主流空调/电视/风扇协议库
-│   ├── wifi.zig        # Wi-Fi STA / SoftAP 配网与周边扫描
-│   ├── ble.zig         # NimBLE 蓝牙 GATT 服务
-│   ├── web.zig         # 内嵌 HTTP 控制台与 Captive Portal DNS
-│   ├── web_ui.html     # 编译期嵌入的单页智能家居配置界面
-│   ├── voice.zig       # 小智协议 (Opus) & OpenAI Realtime (24kHz PCM16) 语音客户端
-│   ├── opus.zig        # 精简 libopus 定点编解码 Zig 封装 (16k/24k 自适应)
-│   ├── tools.zig       # 统一硬件工具执行层 (小智 MCP & Realtime Function Calling)
-│   └── config.zig      # NVS Flash 持久化配置中心
+│   ├── app.zig              # 主循环（30 FPS 表情渲染、按键/触摸、业务调度）
+│   ├── board.zig            # ESP32-S3-N16R8 引脚与硬件参数总表
+│   ├── os.zig               # 纯 Zig 双核运行时抽象（SpinLock / Waiter 事件唤醒）
+│   ├── idf_min.zig          # 最小 ESP-IDF FFI 胶水（仅 Wi-Fi / BLE 射频、FreeRTOS、Flash）
+│   ├── hal/                 # 纯 Zig 裸机外设 HAL (gpio / spi / rmt / i2s / rng / timer / sys)
+│   ├── storage/             # 纯 Zig A/B 掉电安全 KV 与 eFuse 加密 (kv / secret / config)
+│   ├── net/                 # 纯 Zig 协议栈 (l2 / proto / dhcp_dns / mdns / tcp / tcp_ooo / stack / tls13 / ws / wifi / ble)
+│   ├── web/                 # 内嵌 HTTP :80 控制台与 PIN 鉴权 (server / auth / status / util / web_ui.html)
+│   ├── drivers/             # 外设驱动 (st7789 / audio / ir / ir_proto)
+│   ├── audio/               # 声学前端、离线唤醒与双通道 DTD (dsp / kws / kws_cnn / vad_dtd / opus)
+│   ├── models/              # 离线 INT8 模型权重 (minibot.kws 4KB / vad_dtd.bin 5.5KB)
+│   ├── voice/               # AI 语音会话 (client / session / realtime / xiaozhi / tools / json)
+│   └── ui/                  # 程序化渲染 (pet_face / pin_overlay)
 ├── tools/
-│   ├── preview_face.zig # 本机软件渲染表情 GIF 预览工具
-│   └── sync_idf.zig     # 纯 Zig ESP-IDF 底座静态库同步工具
-└── libs/esp32s3/        # 预编译 ESP-IDF v6.1.1 底座静态库与引导文件
+│   ├── train_vad_dtd.py     # Tiny-VAD + 双通道 DTD PyTorch 训练与 INT8 导出脚本
+│   ├── preview_face.zig     # 本机软件渲染表情 GIF 预览工具
+│   └── sync_idf.zig         # 纯 Zig ESP-IDF 底座静态库同步工具
+└── libs/esp32s3/            # 精简预编译 ESP-IDF v6.1.1 底层静态库与引导文件
 ```
 
 ---
 
 ## 快速开始
 
-需要提前准备 `zig 0.17.0-xtensa`、`xtensa-esp32s3-elf-g++` 与 `esptool`（可配合 `direnv` 自动加载 PATH）：
+需要提前准备 `zig 0.17.0-xtensa`、`xtensa-esp32s3-elf-g++` 与 `esptool`（可配合 `.envrc` / `direnv` 自动加载 PATH）：
 
 ```bash
-# 编译生成固件 zig-out/minibot.bin (~2s)
-zig build --release=safe
+# 编译生成 Release 固件 zig-out/minibot.bin (~2s)
+zig build -Drelease=true
 
 # 一键烧录 bootloader + 分区表 + 固件到 ESP32-S3-N16R8
-zig build flash --release=safe -Dport=/dev/cu.usbmodemXXXX
+zig build flash -Drelease=true -Dport=/dev/cu.usbmodemXXXX
+
+# 运行核心纯 Zig 模块本机单元测试
+zig test src/audio/dsp.zig && zig test src/hal/i2s.zig && zig test src/net/proto.zig && zig test src/net/mdns.zig
+
+# (可选) 重新训练 Tiny-VAD + 双通道 DTD INT8 模型 (Apple Silicon MPS / CUDA / CPU)
+uv run --with torch --with numpy --with scipy python3 tools/train_vad_dtd.py
 
 # 本机软件渲染表情动效预览 (zig-out/pet_preview.gif)
 zig build preview
-
-# (可选) 自动同步或升级底座 ESP-IDF 静态库
-zig build update-idf -Didf=v6.1.1
 ```
 
-### 首次配网使用
-1. 上电后用手机连接无密码热点 **`MiniBot-Setup`**（如未自动弹窗，浏览器打开 `http://192.168.4.1`）。
-2. 在 **「Wi-Fi」** 页扫描并连接家庭 **2.4GHz** Wi-Fi（ESP32-S3 仅支持 2.4GHz）。
-3. 连网后热点自动关闭，在局域网浏览器打开 `http://<桌宠IP>/` 即可配置语音服务与绑定红外家电。
-4. 随时**长按板载 `BOOT` 键 3 秒**可强制重新呼出配网热点。
+### 首次蓝牙配网
+1. 上电后（或随时**长按板载 `BOOT` 键 3 秒**），屏幕提示进入 BLE 配网并显示 6 位配对/Web PIN 码。
+2. 用电脑 Chrome / Edge 打开 [minibot-docs.pages.dev/setup.html](https://minibot-docs.pages.dev/setup.html)，点击连接 **`MiniBot`**，选择家庭 **2.4GHz** Wi-Fi 并输入密码（也可同步填入语音服务地址与 Token）。
+3. 连网成功后自动关闭 BLE 省电，局域网浏览器访问 `http://minibot.local/` 输入屏幕 PIN 码即可管理设备。
 
 ---
 
@@ -106,4 +106,4 @@ zig build update-idf -Didf=v6.1.1
 
 ## 开源协议
 
-本项目采用 [Apache-2.0](LICENSE) 协议开源。
+本项目采用 [Apache-2.0](LICENSE) 协议开源，第三方组件声明见 [NOTICE](NOTICE)，参与贡献请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
