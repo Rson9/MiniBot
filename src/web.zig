@@ -8,8 +8,8 @@
 //!   5. 系统维护 (实时内存/运行时间、一键重启、恢复出厂设置)
 
 const std = @import("std");
-const idf = @import("esp_idf");
-const sys = idf.sys;
+const sys = @import("idf_min.zig");
+const hal_sys = @import("hal/sys.zig");
 const os = @import("os.zig");
 const wifi = @import("wifi.zig");
 const ble = @import("ble.zig");
@@ -66,21 +66,7 @@ pub fn setResetReason(r: i32) void {
 }
 
 pub fn resetReasonName(r: i32) []const u8 {
-    return switch (r) {
-        sys.ESP_RST_POWERON => "poweron",
-        sys.ESP_RST_EXT => "ext_pin",
-        sys.ESP_RST_SW => "software",
-        sys.ESP_RST_PANIC => "panic",
-        sys.ESP_RST_INT_WDT => "int_wdt",
-        sys.ESP_RST_TASK_WDT => "task_wdt",
-        sys.ESP_RST_WDT => "other_wdt",
-        sys.ESP_RST_DEEPSLEEP => "deepsleep",
-        sys.ESP_RST_BROWNOUT => "brownout",
-        sys.ESP_RST_USB => "usb",
-        sys.ESP_RST_PWR_GLITCH => "pwr_glitch",
-        sys.ESP_RST_CPU_LOCKUP => "cpu_lockup",
-        else => "unknown",
-    };
+    return hal_sys.resetReasonName(r);
 }
 
 pub fn setCurrentMood(m: pet_face.Mood) void {

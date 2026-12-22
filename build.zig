@@ -11,53 +11,12 @@ pub fn build(b: *std.Build) void {
         .abi = .none,
     });
 
-    // 构建精简的 esp_idf Zig 绑定模块 (GPIO / SPI / RMT / I2S 已改为自研纯 Zig 裸机 HAL)
-    const sys_mod = b.createModule(.{
-        .root_source_file = b.path("imports/idf-sys.zig"),
-    });
-    const err_mod = b.createModule(.{
-        .root_source_file = b.path("imports/error.zig"),
-        .imports = &.{.{ .name = "sys", .module = sys_mod }},
-    });
-    const log_mod = b.createModule(.{
-        .root_source_file = b.path("imports/logger.zig"),
-        .imports = &.{.{ .name = "sys", .module = sys_mod }},
-    });
-    const heap_mod = b.createModule(.{
-        .root_source_file = b.path("imports/heap.zig"),
-        .imports = &.{.{ .name = "sys", .module = sys_mod }},
-    });
-    const hw_support_mod = b.createModule(.{
-        .root_source_file = b.path("imports/hw_support.zig"),
-        .imports = &.{.{ .name = "sys", .module = sys_mod }},
-    });
-    const panic_mod = b.createModule(.{
-        .root_source_file = b.path("imports/panic.zig"),
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "hw_support", .module = hw_support_mod },
-        },
-    });
-    const esp_idf_mod = b.createModule(.{
-        .root_source_file = b.path("src/esp_idf.zig"),
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "error", .module = err_mod },
-            .{ .name = "log", .module = log_mod },
-            .{ .name = "heap", .module = heap_mod },
-            .{ .name = "panic", .module = panic_mod },
-        },
-    });
-
-    // 1. 用 Zig 编译桌宠目标文件 app_zig.o
+    // 1. 用 Zig 编译桌宠目标文件 app_zig.o（零外部 IDF 绑定模块，2.35 MB imports/ 已彻底移除）
     const app_mod = b.createModule(.{
         .root_source_file = b.path("src/app.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{
-            .{ .name = "esp_idf", .module = esp_idf_mod },
-        },
     });
     const app_obj = b.addObject(.{
         .name = "app_zig",

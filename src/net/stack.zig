@@ -5,13 +5,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const os = @import("../os.zig");
+const hal_rng = @import("../hal/rng.zig");
+const idf = @import("../idf_min.zig");
 const proto = @import("proto.zig");
 const dhcp_dns = @import("dhcp_dns.zig");
 const tcp = @import("tcp.zig");
 const mdns = @import("../mdns.zig");
 
 const is_esp = builtin.os.tag == .freestanding;
-const idf = if (is_esp) @import("esp_idf") else struct {};
 const log = std.log.scoped(.net);
 
 // ======================== ESP-IDF Wi-Fi L2 原始帧 C ABI ========================
@@ -25,21 +26,14 @@ const esp_l2 = if (is_esp) struct {
     extern fn esp_wifi_internal_free_rx_buffer(eb: ?*anyopaque) void;
     extern fn esp_wifi_internal_tx(ifx: c_int, buffer: *anyopaque, len: u16) c_int;
     extern fn esp_wifi_internal_set_sta_ip() c_int;
-    extern fn esp_timer_get_time() i64;
-    extern fn esp_fill_random(buf: [*]u8, len: usize) void;
 } else struct {};
 
 fn nowMs() u32 {
-    if (!is_esp) return 0;
-    const us = esp_l2.esp_timer_get_time();
-    return @truncate(@as(u64, @intCast(@max(0, us))) / 1000);
+    return os.nowMs();
 }
 
 fn randU32() u32 {
-    if (!is_esp) return 0x1234_5678;
-    var v: u32 = 0;
-    esp_l2.esp_fill_random(@ptrCast(&v), 4);
-    return v;
+    return hal_rng.nextU32();
 }
 
 // ======================== 跨任务轻量原子锁 ========================
@@ -211,8 +205,7 @@ pub fn init(mac: [6]u8, got_ip_cb: *const fn (ip: [4]u8) void) !void {
     g_got_ip_cb = got_ip_cb;
 
     if (is_esp) {
-        var psram = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
-        const alloc = psram.allocator();
+        const alloc = idf.PsramAllocator.allocator();
         g_rx_ring = try alloc.alloc(RxSlot, rx_ring_cap);
         const tcp_pool = try alloc.alloc(u8, tcp.max_conns * tcp_rx_per_conn);
         g_tcp.attachRxBuffers(tcp_pool, tcp_rx_per_conn);

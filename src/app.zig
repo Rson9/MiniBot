@@ -2,8 +2,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const idf = @import("esp_idf");
-const sys = idf.sys;
+const idf = @import("idf_min.zig");
+const hal_sys = @import("hal/sys.zig");
 
 const board = @import("board.zig");
 const os = @import("os.zig");
@@ -31,9 +31,9 @@ fn appMain() callconv(.c) void {
 }
 
 fn run() !void {
-    const rst = sys.esp_reset_reason();
+    const rst = hal_sys.resetReasonCode();
     web.setResetReason(@intCast(rst));
-    log.info("=== MiniBot 启动 (reset={s}/{d}) ===", .{ web.resetReasonName(@intCast(rst)), rst });
+    log.info("=== MiniBot 启动 (reset={s}/{d}) ===", .{ hal_sys.resetReasonName(@intCast(rst)), rst });
     log.info("Zig {s} | CPU: {s}", .{ @as([]const u8, builtin.zig_version_string), builtin.cpu.model.name });
 
     // 1. 初始化纯 Zig 掉电安全 Flash KV 并加载持久化配置 (蓝牙/亮度/音量/AI/红外码本)
@@ -41,11 +41,10 @@ fn run() !void {
     config.loadAll();
 
     // 2. 强制从 8MB Octal PSRAM 分配 240x240 RGB565 帧缓冲 (115 KB)，把宝贵的内部 SRAM 全留给 Wi-Fi / BLE / DMA
-    var heap = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
-    const allocator = heap.allocator();
+    const allocator = idf.PsramAllocator.allocator();
     const fb = try allocator.alloc(u16, st7789.pixel_count);
     defer allocator.free(fb);
-    log.info("帧缓冲就绪 (115 KB)，剩余可用内存: {d} KB", .{heap.freeSize() / 1024});
+    log.info("帧缓冲就绪 (115 KB)，剩余可用内存: {d} KB", .{idf.PsramAllocator.freeSize() / 1024});
 
     // 3. 初始化 1.54 寸 ST7789 彩屏 (纯 Zig 裸机 SPI2 + LEDC 5kHz PWM 调光)
     const screen = st7789.St7789.init();
@@ -221,7 +220,7 @@ fn run() !void {
             .reboot => {
                 log.warn("收到 Web 重启指令，即将重启...", .{});
                 os.sleepMs(300);
-                sys.esp_restart();
+                hal_sys.reboot();
             },
             .factory_reset => {
                 os.sleepMs(300);
@@ -288,9 +287,9 @@ fn run() !void {
     }
 }
 
-pub const panic = idf.esp_panic.panic;
+pub const panic = idf.panic;
 const log = std.log.scoped(.pet);
 pub const std_options: std.Options = .{
     .log_level = .info,
-    .logFn = idf.log.espLogFn,
+    .logFn = idf.stdLogFn,
 };

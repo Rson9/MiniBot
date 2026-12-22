@@ -7,8 +7,7 @@
 //!   - "wake_0".."wake_2"              : 离线自定义唤醒词模板
 
 const std = @import("std");
-const idf = @import("esp_idf");
-const sys = idf.sys;
+const hal_sys = @import("hal/sys.zig");
 const kv = @import("kv.zig");
 const ir = @import("ir.zig");
 const kws = @import("kws.zig");
@@ -248,7 +247,7 @@ pub fn clearWakeTemplates() void {
 pub fn factoryReset() void {
     log.warn("执行恢复出厂设置，正在清空 Flash KV...", .{});
     kv.eraseAll() catch {};
-    sys.esp_restart();
+    hal_sys.reboot();
 }
 
 fn copyField(dst: []u8, dst_len: *usize, src: []const u8) void {

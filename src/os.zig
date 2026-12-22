@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const hal_timer = @import("hal/timer.zig");
 
 const is_esp = builtin.os.tag == .freestanding;
 
@@ -27,7 +28,6 @@ const rt = if (is_esp) struct {
         out_handle: ?*?*anyopaque,
         core_id: i32,
     ) i32;
-    extern fn esp_timer_get_time() i64;
 } else struct {};
 
 pub fn sleepMs(ms: u32) void {
@@ -37,9 +37,7 @@ pub fn sleepMs(ms: u32) void {
 }
 
 pub fn nowUs() u64 {
-    if (!is_esp) return 0;
-    const us = rt.esp_timer_get_time();
-    return @intCast(@max(0, us));
+    return hal_timer.nowUs();
 }
 
 pub fn nowMs() u32 {

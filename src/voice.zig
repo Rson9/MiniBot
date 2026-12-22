@@ -6,8 +6,7 @@
 //!   2. OpenAI Realtime 协议 (WebSocket): session.update / input_audio_buffer.append / response.audio.delta / server_vad
 
 const std = @import("std");
-const idf = @import("esp_idf");
-const sys = idf.sys;
+const sys = @import("idf_min.zig");
 const os = @import("os.zig");
 const config = @import("config.zig");
 const wifi = @import("wifi.zig");
@@ -160,8 +159,7 @@ fn parseWsUrl(raw: []const u8) ?ParsedUrl {
 
 fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     // 强制从 8MB Octal PSRAM 分配语音/Opus/DSP/KWS 大缓冲 (~180 KB)，绝不挤占内部 SRAM（留给 Wi-Fi/BLE/TLS）
-    var heap = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
-    const alloc = heap.allocator();
+    const alloc = sys.PsramAllocator.allocator();
 
     const rx_buf = alloc.alloc(u8, 98304) catch return;
     defer alloc.free(rx_buf);

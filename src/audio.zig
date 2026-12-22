@@ -4,7 +4,7 @@
 //! - 2MB PSRAM 无锁抖动环形缓冲：网络收包零阻塞写入，独立播放线程平滑喂给 GDMA
 
 const std = @import("std");
-const idf = @import("esp_idf");
+const idf = @import("idf_min.zig");
 const os = @import("os.zig");
 const board = @import("board.zig");
 const config = @import("config.zig");
@@ -35,8 +35,7 @@ pub const Audio = struct {
 
         // 0. 从 8MB PSRAM 分配 2MB 流式播音环形缓冲（容纳 >65 秒超长回复预缓冲）
         if (g_play_buf == null) {
-            var psram = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
-            g_play_buf = try psram.allocator().alloc(i16, play_ring_cap);
+            g_play_buf = try idf.PsramAllocator.allocator().alloc(i16, play_ring_cap);
         }
 
         // 1. 纯 Zig 裸机初始化麦克风 (I2S0 RX + GDMA IN CH0)

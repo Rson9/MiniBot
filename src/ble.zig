@@ -14,8 +14,7 @@
 //!       * 远程切换桌宠表情 (idle / happy / angry / shy / shocked / sleepy / thinking / listening / speaking)
 
 const std = @import("std");
-const idf = @import("esp_idf");
-const sys = idf.sys;
+const sys = @import("idf_min.zig");
 const wifi = @import("wifi.zig");
 const config = @import("config.zig");
 const voice = @import("voice.zig");
@@ -239,7 +238,7 @@ pub fn isProvisioning() bool {
 
 fn startStack() !void {
     if (@atomicLoad(bool, &stack_active, .acquire)) return;
-    try idf.err.espCheckError(nimble_port_init());
+    try sys.check(nimble_port_init());
     _ = sys.esp_coex_preference_set(0); // ESP_COEX_PREFER_WIFI
 
     ble_hs_cfg.reset_cb = onReset;

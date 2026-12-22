@@ -3,8 +3,7 @@
 //! - 连上家里 Wi-Fi 后可通过 http://minibot.local/ 或局域网 IP 访问 Web 控制台
 
 const std = @import("std");
-const idf = @import("esp_idf");
-const sys = idf.sys;
+const sys = @import("idf_min.zig");
 const board = @import("board.zig");
 const kv = @import("kv.zig");
 const net = @import("net/stack.zig");
@@ -167,7 +166,7 @@ fn ensureWifiDriverInit() !void {
 
     const loop_err = sys.esp_event_loop_create_default();
     if (loop_err != sys.ESP_OK and loop_err != sys.ESP_ERR_INVALID_STATE) {
-        try idf.err.espCheckError(loop_err);
+        try sys.check(loop_err);
     }
 
     var init_cfg = sys.wifi_init_config_t{
@@ -202,10 +201,10 @@ fn ensureWifiDriverInit() !void {
         .magic = sys.WIFI_INIT_CONFIG_MAGIC,
     };
 
-    try idf.err.espCheckError(sys.esp_wifi_init(&init_cfg));
-    try idf.err.espCheckError(sys.esp_event_handler_register(sys.WIFI_EVENT, -1, wifiEventHandler, null));
-    try idf.err.espCheckError(sys.esp_wifi_set_mode(sys.WIFI_MODE_STA));
-    try idf.err.espCheckError(sys.esp_wifi_start());
+    try sys.check(sys.esp_wifi_init(&init_cfg));
+    try sys.check(sys.esp_event_handler_register(sys.WIFI_EVENT, -1, wifiEventHandler, null));
+    try sys.check(sys.esp_wifi_set_mode(sys.WIFI_MODE_STA));
+    try sys.check(sys.esp_wifi_start());
     _ = sys.esp_wifi_set_ps(sys.WIFI_PS_NONE);
 
     // 启动纯 Zig TCP/IP 协议栈，直接挂接 Wi-Fi L2 原始帧（彻底甩掉 LwIP / esp_netif）
@@ -231,8 +230,8 @@ fn connectWith(ssid: []const u8, password: []const u8) !void {
     ip_len = 0;
 
     @atomicStore(State, &state, .connecting, .release);
-    try idf.err.espCheckError(sys.esp_wifi_set_config(sys.WIFI_IF_STA, &sta_cfg));
-    try idf.err.espCheckError(sys.esp_wifi_connect());
+    try sys.check(sys.esp_wifi_set_config(sys.WIFI_IF_STA, &sta_cfg));
+    try sys.check(sys.esp_wifi_connect());
 }
 
 fn wifiEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, _: ?*anyopaque) callconv(.c) void {

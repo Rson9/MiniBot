@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tls13 = @import("tls13.zig");
 const net = @import("net/stack.zig");
+const hal_rng = @import("hal/rng.zig");
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
@@ -15,17 +16,8 @@ const log = std.log.scoped(.ws);
 
 const is_esp = builtin.os.tag == .freestanding;
 
-const trng = if (is_esp) struct {
-    extern fn esp_fill_random(buf: [*]u8, len: usize) void;
-} else struct {};
-
 fn fillRandom(buf: []u8) void {
-    if (is_esp) {
-        trng.esp_fill_random(buf.ptr, buf.len);
-    } else {
-        var prng = std.Random.DefaultPrng.init(0x5A17_BEEF_1234_5678);
-        prng.random().bytes(buf);
-    }
+    hal_rng.fillBytes(buf);
 }
 
 // ======================== 纯 Zig TCP Reader/Writer 适配器 ========================
