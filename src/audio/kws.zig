@@ -38,7 +38,11 @@ pub const FeatureExtractor = struct {
 
     pub fn init() FeatureExtractor {
         var self: FeatureExtractor = undefined;
+        self.initInPlace();
+        return self;
+    }
 
+    pub fn initInPlace(self: *FeatureExtractor) void {
         // 1. Hann 窗
         const inv_n = 2.0 * std.math.pi / @as(f32, @floatFromInt(fft_size - 1));
         for (0..fft_size) |i| {
@@ -64,7 +68,6 @@ pub const FeatureExtractor = struct {
                 self.dct_cos[k][n] = @cos((std.math.pi * kf * (nf + 0.5)) / m_f);
             }
         }
-        return self;
     }
 
     /// 从 512 点 16-bit PCM 计算一帧 12 维浮点 MFCC
@@ -135,7 +138,16 @@ pub const WakeDetector = struct {
     pcm_fill: usize = 0,
 
     pub fn init() WakeDetector {
-        return .{ .fe = FeatureExtractor.init() };
+        var d: WakeDetector = undefined;
+        d.initInPlace();
+        return d;
+    }
+
+    pub fn initInPlace(self: *WakeDetector) void {
+        self.fe.initInPlace();
+        self.frame_count = 0;
+        @memset(&self.pcm_ring, 0);
+        self.pcm_fill = 0;
     }
 
     pub fn resetUtterance(self: *WakeDetector) void {

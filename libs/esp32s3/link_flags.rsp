@@ -103,6 +103,8 @@ libs/esp32s3/a/libesp_blockdev_util.a
 libs/esp32s3/a/libesp_hal_cam.a
 libs/esp32s3/a/libesp_driver_cam.a
 libs/esp32s3/a/libesp_driver_i2c.a
+libs/esp32s3/a/libesp_hal_i2s.a
+libs/esp32s3/a/libesp_driver_i2s.a
 libs/esp32s3/a/libesp_hal_mcpwm.a
 libs/esp32s3/a/libesp_driver_mcpwm.a
 libs/esp32s3/a/libesp_hal_pcnt.a
@@ -428,6 +430,8 @@ esp_app_desc
 esp_efuse_startup_include_func
 -u
 esp_security_init_include_impl
+-u
+mbedtls_psa_crypto_init_include_impl
 -u
 esp_flash_spi_init_include_func
 -u

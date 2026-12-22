@@ -308,8 +308,22 @@ fn runWifiScanAndNotify() void {
         return;
     };
 
-    var out: [480]u8 = undefined;
-    sendNotify(prov.formatScanJson(aps[0..count], &out));
+    // 按单条热点分包推送（每包 ~55B，兼容所有手机/电脑 BLE ATT MTU，彻底避免长 JSON 截断）
+    sendNotify("{\"state\":\"scan_start\"}");
+    os.sleepMs(25);
+    for (aps[0..count]) |*ap| {
+        var esc_ssid: [64]u8 = undefined;
+        const clean = prov.escapeJsonStr(&esc_ssid, ap.ssidSlice());
+        var item: [128]u8 = undefined;
+        const msg = std.fmt.bufPrint(&item, "{{\"state\":\"scan_ap\",\"s\":\"{s}\",\"r\":{d},\"o\":{s}}}", .{
+            clean,
+            ap.rssi,
+            if (ap.open) "true" else "false",
+        }) catch continue;
+        sendNotify(msg);
+        os.sleepMs(25);
+    }
+    sendNotify("{\"state\":\"scan_done\"}");
 }
 
 fn formatStatusJson(out: []u8) []const u8 {
@@ -460,28 +474,7 @@ fn onMoodAccess(_: u16, _: u16, ctxt: *BleGattAccessCtxt, _: ?*anyopaque) callco
     if (os_mbuf_copydata(om, 0, @intCast(total), &buf) != 0) return 1;
 
     const cmd = std.mem.trim(u8, buf[0..total], " \r\n\t");
-    const parsed: ?pet_face.Mood = if (std.mem.eql(u8, cmd, "idle"))
-        .idle
-    else if (std.mem.eql(u8, cmd, "happy"))
-        .happy
-    else if (std.mem.eql(u8, cmd, "angry"))
-        .angry
-    else if (std.mem.eql(u8, cmd, "shy"))
-        .shy
-    else if (std.mem.eql(u8, cmd, "shocked"))
-        .shocked
-    else if (std.mem.eql(u8, cmd, "sleepy"))
-        .sleepy
-    else if (std.mem.eql(u8, cmd, "thinking"))
-        .thinking
-    else if (std.mem.eql(u8, cmd, "listening"))
-        .listening
-    else if (std.mem.eql(u8, cmd, "speaking"))
-        .speaking
-    else
-        null;
-
-    if (parsed) |m| {
+    if (std.meta.stringToEnum(pet_face.Mood, cmd)) |m| {
         @atomicStore(u8, &pending_mood_raw, @backingInt(m), .release);
         log.info("BLE 远程切换表情 -> {s}", .{@tagName(m)});
     } else {

@@ -45,7 +45,7 @@ pub const Audio = struct {
             @intCast(board.mic.pin_din),
         );
 
-        // 2. 纯 Zig 裸机初始化 MAX98357A 功放喇叭 (I2S1 TX + GDMA OUT CH0)
+        // 2. 初始化 MAX98357A 功放喇叭 (I2S1 TX)
         self.tx = hal_i2s.TxChannel.init(
             @intCast(board.speaker.pin_bclk),
             @intCast(board.speaker.pin_ws),
@@ -154,7 +154,7 @@ pub const Audio = struct {
     /// 启动独立流式播音 + 提示音后台线程（绑定到 Core 1，独占 I2S TX 避免并发写冲突）
     pub fn startBeepWorker(self: *Audio) !void {
         beep_audio_ptr = self;
-        try os.spawnPinned(audioTxWorkerTask, "zig_play", 8192, 3, .core1);
+        try os.spawnPinned(audioTxWorkerTask, "zig_play", 4096, 3, .core1);
     }
 
     fn playToneDirect(self: *Audio, freq_hz: f32, duration_ms: u32, amplitude: f32) !void {

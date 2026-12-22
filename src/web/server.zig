@@ -163,7 +163,7 @@ pub fn takePendingSysAction() SysAction {
 
 /// 启动内嵌 HTTP 控制台 (端口 80)
 pub fn start() !void {
-    try os.spawn(httpServerTask, "zig_http", 16384, 4);
+    try os.spawn(httpServerTask, "zig_http", 6144, 4);
     log.info("全功能 Web 控制台已启动 (HTTP :80 -> http://minibot.local/)", .{});
 }
 

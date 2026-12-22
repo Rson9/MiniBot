@@ -384,6 +384,7 @@
       <label>Wi-Fi 密码</label>
       <input class="inp" id="f_pass" type="password" placeholder="无密码留空">
     </div>
+    <div id="wifi_err" class="hidden" style="background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.35);color:#f87171;border-radius:12px;padding:10px 12px;font-size:13px;margin-bottom:12px"></div>
 
     <details class="adv">
       <summary>同时配置 AI 语音服务（EchoMe / 小智，可选）</summary>
@@ -449,9 +450,11 @@
 </div>
 
 <script>
-const SVC_UUID = 0xFFF0, CHR_WRITE = 0xFFF1, CHR_STATUS = 0xFFF2;
+const SVC_UUID = '0000fff0-0000-1000-8000-00805f9b34fb';
+const CHR_WRITE = '0000fff1-0000-1000-8000-00805f9b34fb';
+const CHR_STATUS = '0000fff2-0000-1000-8000-00805f9b34fb';
 let bleDev = null, chrWrite = null, chrStatus = null;
-let protoVal = 1, rtModeVal = 0, lastPin = '';
+let protoVal = 1, rtModeVal = 0, lastPin = '', scannedAps = [];
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 if (!navigator.bluetooth) {
@@ -554,8 +557,13 @@ function disconnectBle() { if (bleDev && bleDev.gatt.connected) bleDev.gatt.disc
 async function writeJson(obj) {
   if (!chrWrite) throw new Error('蓝牙未连接');
   const bytes = enc.encode(JSON.stringify(obj));
-  if (bytes.length <= 240) await chrWrite.writeValue(bytes);
-  else await chrWrite.writeValueWithResponse(bytes);
+  if (chrWrite.writeValueWithoutResponse && bytes.length <= 180) {
+    await chrWrite.writeValueWithoutResponse(bytes);
+  } else if (chrWrite.writeValueWithResponse) {
+    await chrWrite.writeValueWithResponse(bytes);
+  } else {
+    await chrWrite.writeValue(bytes);
+  }
 }
 
 async function scanWifi() {
@@ -584,15 +592,22 @@ async function sendProvision() {
   if (pin) payload.cert_sha256 = pin;
 
   const btn = document.getElementById('btn_send');
-  btn.disabled = true; btn.textContent = '正在下发并连接...';
+  const errBox = document.getElementById('wifi_err');
+  errBox.classList.add('hidden');
+  btn.disabled = true; btn.textContent = '正在连接 Wi-Fi...';
   try {
     await writeJson(payload);
     log('已下发配网配置，等待联网...');
   } catch (e) {
     tip('下发失败'); log('下发失败: ' + e.message);
-  } finally {
-    setTimeout(() => { btn.disabled = false; btn.textContent = '连接此 Wi-Fi'; }, 2500);
+    btn.disabled = false; btn.textContent = '连接此 Wi-Fi';
   }
+}
+
+function wifiReasonMsg(r) {
+  if (r === 1 || r === 14 || r === 15 || r === 202 || r === 204) return 'Wi-Fi 密码错误或认证失败，请核对密码后重试';
+  if (r === 201) return '未找到该 2.4GHz 热点，请确认名称或路由器距离';
+  return `Wi-Fi 连接失败 (错误码 ${r})，请检查密码后重试`;
 }
 
 function handleStatus(txt) {
@@ -600,9 +615,20 @@ function handleStatus(txt) {
   let d;
   try { d = JSON.parse(txt); } catch { return; }
 
-  if (d.state === 'scan_done' && Array.isArray(d.aps)) {
+  if (d.state === 'scan_start') {
+    scannedAps = [];
+    renderAps(scannedAps);
+    return;
+  }
+  if (d.state === 'scan_ap' && d.s) {
+    if (!scannedAps.some(x => x.s === d.s)) scannedAps.push({ s: d.s, r: d.r, o: !!d.o });
+    renderAps(scannedAps);
+    return;
+  }
+  if (d.state === 'scan_done') {
     document.getElementById('scan_ico').classList.remove('spin');
-    renderAps(d.aps);
+    if (Array.isArray(d.aps)) scannedAps = d.aps;
+    renderAps(scannedAps);
     return;
   }
   if (d.web_pin) {
@@ -612,7 +638,21 @@ function handleStatus(txt) {
     document.getElementById('done_pin').textContent = d.web_pin;
     document.getElementById('pin_card').classList.remove('hidden');
   }
+  if (d.state === 'disconnected' && d.reason) {
+    const errBox = document.getElementById('wifi_err');
+    const msg = wifiReasonMsg(d.reason);
+    errBox.textContent = '⚠ ' + msg;
+    errBox.classList.remove('hidden');
+    const btn = document.getElementById('btn_send');
+    btn.disabled = false; btn.textContent = '重新连接 Wi-Fi';
+    tip(msg);
+    document.getElementById('f_pass').focus();
+    return;
+  }
   if (d.state === 'connected' && d.ip) {
+    document.getElementById('wifi_err').classList.add('hidden');
+    const btn = document.getElementById('btn_send');
+    btn.disabled = false; btn.textContent = '连接此 Wi-Fi';
     setStep(3);
     const scr = document.getElementById('dev_screen');
     scr.classList.remove('listening'); scr.classList.add('happy');

@@ -221,6 +221,8 @@ pub fn runSession(
         }
 
         const samples = pcm_in[0..samples_read];
+        var raw_mic: [320]i16 = undefined;
+        @memcpy(raw_mic[0..samples.len], samples);
         const ref_samples = ref_in[0..samples_read];
         _ = snd.popSpeakerRef(ref_samples);
         const fe = frontend.process(samples, ref_samples);
@@ -406,7 +408,9 @@ pub fn runSession(
                         rt_fifo_head = (rt_fifo_head + trim) % rt_fifo.len;
                         rt_fifo_count = 1920;
                     }
-                    const kws_barge = kws_cnn.isBuiltinReady() and fe.rms > 0.055 and cnn_det.feedPcm(&detector.fe, samples, fe.speech).triggered;
+                    // 用未经过 -31dB 回声压制的原始麦克风信号喂给唤醒词 CNN；播报期要求高置信度 (>=0.94) 防止长句 TTS 误触
+                    const kws_res = if (kws_cnn.isBuiltinReady()) cnn_det.feedPcm(&detector.fe, raw_mic[0..samples.len], true) else kws_cnn.DetectResult{ .triggered = false, .score = 0 };
+                    const kws_barge = kws_res.triggered and kws_res.score >= 0.94;
                     if (fe.barge_in or kws_barge or ptt) {
                         log.info("Realtime 检测到打断 (voice={}, kws={}, ptt={})，立即停止播音", .{ fe.barge_in, kws_barge, ptt });
                         if (active_resp_id_len > 0) {

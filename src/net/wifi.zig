@@ -27,9 +27,22 @@ var ip_bytes: [4]u8 = @splat(0);
 var cur_ssid_buf: [33]u8 = @splat(0);
 var cur_ssid_len: usize = 0;
 var just_connected_flag: bool = false;
+var last_disconnect_reason: u8 = 0;
+var fail_streak: u8 = 0;
+var just_failed_reason: u8 = 0;
 
 pub fn getState() State {
     return @atomicLoad(State, &state, .acquire);
+}
+
+pub fn getLastDisconnectReason() u8 {
+    return @atomicLoad(u8, &last_disconnect_reason, .acquire);
+}
+
+/// 主循环轮询：若连续连接失败（如密码错误），返回一次断开原因码供 BLE 推送错误提示
+pub fn takeJustFailed() ?u8 {
+    const r = @atomicRmw(u8, &just_failed_reason, .Xchg, 0, .acq_rel);
+    return if (r != 0) r else null;
 }
 
 pub fn isConnected() bool {
@@ -231,22 +244,37 @@ fn connectWith(ssid: []const u8, password: []const u8) !void {
     cur_ssid_len = s_len;
     ip_len = 0;
 
+    @atomicStore(u8, &last_disconnect_reason, 0, .release);
+    @atomicStore(u8, &fail_streak, 0, .release);
+    @atomicStore(u8, &just_failed_reason, 0, .release);
     @atomicStore(State, &state, .connecting, .release);
     try sys.check(sys.esp_wifi_set_config(sys.WIFI_IF_STA, &sta_cfg));
     try sys.check(sys.esp_wifi_connect());
 }
 
-fn wifiEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, _: ?*anyopaque) callconv(.c) void {
+fn wifiEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, event_data: ?*anyopaque) callconv(.c) void {
     if (event_id == sys.WIFI_EVENT_STA_CONNECTED) {
         log.info("Wi-Fi L2 关联成功，启动纯 Zig DHCP 申请 IP...", .{});
         net.onLinkUp();
     } else if (event_id == sys.WIFI_EVENT_STA_DISCONNECTED) {
+        var reason: u8 = 0;
+        if (event_data) |ptr| {
+            const bytes: [*]const u8 = @ptrCast(ptr);
+            reason = bytes[39];
+        }
         net.onLinkDown();
+        @atomicStore(u8, &last_disconnect_reason, reason, .release);
         if (getState() != .unconfigured) {
             @atomicStore(State, &state, .disconnected, .release);
             ip_len = 0;
-            log.warn("Wi-Fi 断开，尝试自动重连...", .{});
-            _ = sys.esp_wifi_connect();
+            const cnt = @atomicRmw(u8, &fail_streak, .Add, 1, .acq_rel) + 1;
+            if (cnt >= 3) {
+                @atomicStore(u8, &just_failed_reason, if (reason != 0) reason else 1, .release);
+                log.warn("Wi-Fi 连续失败 {d} 次 (reason={d})，暂停重连并等待重新配网", .{ cnt, reason });
+            } else {
+                log.warn("Wi-Fi 断开 (reason={d})，第 {d}/3 次重连...", .{ reason, cnt });
+                _ = sys.esp_wifi_connect();
+            }
         }
     }
 }

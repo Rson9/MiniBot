@@ -123,7 +123,7 @@ pub extern fn esp_get_free_heap_size() u32;
 const MALLOC_CAP_8BIT: u32 = 1 << 2;
 const MALLOC_CAP_SPIRAM: u32 = 1 << 10;
 
-extern fn heap_caps_malloc(size: usize, caps: u32) ?*anyopaque;
+extern fn heap_caps_aligned_alloc(alignment: usize, size: usize, caps: u32) ?*anyopaque;
 extern fn heap_caps_free(ptr: ?*anyopaque) void;
 extern fn heap_caps_get_free_size(caps: u32) usize;
 
@@ -144,9 +144,10 @@ pub const PsramAllocator = struct {
         .free = freeFn,
     };
 
-    fn allocFn(_: *anyopaque, len: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+    fn allocFn(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
         if (!is_esp) return null;
-        const p = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) orelse return null;
+        const align_bytes = @max(@as(usize, 4), alignment.toByteUnits());
+        const p = heap_caps_aligned_alloc(align_bytes, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) orelse return null;
         return @ptrCast(p);
     }
 
@@ -190,6 +191,9 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
         @memcpy(buf[0..n], msg[0..n]);
         buf[n] = 0;
         _ = ets_printf("\r\n[PANIC] %s\r\n", &buf);
+        // 等待 UART FIFO 把完整 panic 日志刷完再复位
+        var i: u32 = 0;
+        while (i < 4_000_000) : (i += 1) asm volatile ("" ::: .{ .memory = true });
     }
     hal_sys.reboot();
 }

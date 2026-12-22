@@ -96,7 +96,7 @@ pub fn start(snd: *audio.Audio, ir_dev: *const ir.IrTransceiver) !void {
     g_ir = ir_dev;
     // 将重负载音频 DSP + KWS + Opus + WS 绑定到独立 CPU Core 1，
     // 让 Core 0 专心跑 Wi-Fi / TCP / 30FPS 屏幕动效与按键，彻底消除说话时卡顿
-    try os.spawnPinned(voiceTask, "zig_voice", 32768, 2, .core1);
+    try os.spawnPinned(voiceTask, "zig_voice", 20480, 2, .core1);
     log.info("语音客户端任务已启动 (支持小智协议 & OpenAI Realtime)", .{});
 }
 
@@ -178,13 +178,13 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     defer alloc.free(pcm_out);
     const frontend = alloc.create(dsp.AudioFrontEnd) catch return;
     defer alloc.destroy(frontend);
-    frontend.* = .{};
+    frontend.initInPlace();
     const detector = alloc.create(kws.WakeDetector) catch return;
     defer alloc.destroy(detector);
-    detector.* = kws.WakeDetector.init();
+    detector.initInPlace();
     const cnn_det = alloc.create(kws_cnn.CnnWakeDetector) catch return;
     defer alloc.destroy(cnn_det);
-    cnn_det.* = .{};
+    @memset(std.mem.asBytes(cnn_det), 0);
     var opus_enc = opus.Encoder.init(alloc) catch return;
     defer opus_enc.deinit();
     var opus_dec = opus.Decoder.init(alloc) catch return;
