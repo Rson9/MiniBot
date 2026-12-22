@@ -1,0 +1,28 @@
+MiniBot
+Copyright 2026 MiniBot Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes or links against the following third-party components,
+each governed by its respective license:
+
+- ESP-IDF & Apache Mynewt NimBLE (Espressif Systems)
+  License: Apache License 2.0
+  https://github.com/espressif/esp-idf
+
+- Espressif ESP32-S3 Wi-Fi / BLE / PHY Binary Libraries
+  Copyright Espressif Systems (Shanghai) Co., Ltd.
+  Redistributed as permitted by Espressif's ESP-IDF binary license terms.
+
+- FreeRTOS Kernel
+  License: MIT License
+  https://github.com/FreeRTOS/FreeRTOS-Kernel
+
+- Opus Audio Codec (libopus)
+  Copyright 2001-2024 Xiph.Org Foundation and contributors
+  License: BSD 3-Clause License
+  https://opus-codec.org/
+
+- Zig Standard Library
+  License: MIT License
+  https://ziglang.org/

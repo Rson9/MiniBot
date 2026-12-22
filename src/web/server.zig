@@ -1,0 +1,494 @@
+//! 纯 Zig 全功能内嵌 Web 管理控制台 (HTTP :80，配合 http://minibot.local/ mDNS 访问)
+//!
+//! 管理范围:
+//!   1. Wi-Fi 配网 / 热点开关 / 蓝牙广播开关
+//!   2. 屏幕 PWM 亮度 (0-100%) / 音量 (0-100%) / 9 种表情实时互动
+//!   3. 万能红外遥控中心 (8 个可命名槽位：一键学习原始波形 -> NVS -> 一键发射/删除 + NEC 测试)
+//!   4. AI 语音参数配置 (API 地址 / Key / 模型 / 人设提示词持久化)
+//!   5. 系统维护 (实时内存/运行时间、一键重启、恢复出厂设置)
+
+const std = @import("std");
+const os = @import("../os.zig");
+const wifi = @import("../net/wifi.zig");
+const ble = @import("../net/ble.zig");
+const voice = @import("../voice/client.zig");
+const config = @import("../storage/config.zig");
+const pet_face = @import("../ui/pet_face.zig");
+const net = @import("../net/stack.zig");
+const util = @import("util.zig");
+const auth = @import("auth.zig");
+const status_json = @import("status.zig");
+
+const appendSlice = util.appendSlice;
+const appendFmt = util.appendFmt;
+const appendJsonEscaped = util.appendJsonEscaped;
+const sendResponse = util.sendResponse;
+const sendResponseWithHeaders = util.sendResponseWithHeaders;
+const extractFormField = util.extractFormField;
+const parseMood = util.parseMood;
+
+var login_limiter: auth.RateLimiter = .{};
+
+const log = std.log.scoped(.web);
+
+// ======================== 与主循环的原子指令队列 ========================
+
+pub const IrNecCmd = struct {
+    addr: u8,
+    cmd: u8,
+};
+
+pub const IrLearnReq = struct {
+    slot: usize,
+    name: []const u8,
+};
+
+pub const SysAction = enum(u8) {
+    none = 0,
+    reboot = 1,
+    factory_reset = 2,
+};
+
+pub const IrTestCmd = struct {
+    kind: u8,
+    brand: u8,
+};
+
+var current_mood_raw: u8 = @backingInt(pet_face.Mood.idle);
+var pending_mood_raw: u8 = 0xFF;
+var pending_brightness_raw: u8 = 0xFF;
+var pending_volume_beep: bool = false;
+var pending_basic_save: bool = false;
+var pending_ir_slot: u8 = 0xFF;
+var pending_ir_nec: u32 = 0;
+var pending_ir_test: u32 = 0;
+var pending_sys_action: u8 = 0;
+
+var learn_req_slot: u8 = 0xFF;
+var learn_req_name: [24]u8 = @splat(0);
+var learn_req_name_len: usize = 0;
+var learning_active_slot: i8 = -1;
+var uptime_seconds: u32 = 0;
+var last_reset_reason: i32 = 0;
+
+pub fn setResetReason(r: i32) void {
+    @atomicStore(i32, &last_reset_reason, r, .release);
+}
+
+pub fn setCurrentMood(m: pet_face.Mood) void {
+    @atomicStore(u8, &current_mood_raw, @backingInt(m), .release);
+}
+
+pub fn setUptimeSeconds(sec: u32) void {
+    @atomicStore(u32, &uptime_seconds, sec, .release);
+}
+
+pub fn setLearningSlot(slot: i8) void {
+    @atomicStore(i8, &learning_active_slot, slot, .release);
+}
+
+pub fn takePendingMood() ?pet_face.Mood {
+    const raw = @atomicRmw(u8, &pending_mood_raw, .Xchg, 0xFF, .acq_rel);
+    if (raw == 0xFF) return null;
+    return std.enums.fromInt(pet_face.Mood, raw);
+}
+
+pub fn takePendingBrightness() ?u8 {
+    const raw = @atomicRmw(u8, &pending_brightness_raw, .Xchg, 0xFF, .acq_rel);
+    return if (raw == 0xFF) null else raw;
+}
+
+/// 供语音/MCP/FC 工具实时调节屏幕亮度并触发延迟 NVS 落盘
+pub fn requestBrightness(val: u8) void {
+    const clamped = @min(val, 100);
+    config.settings.brightness = clamped;
+    @atomicStore(u8, &pending_brightness_raw, clamped, .release);
+    @atomicStore(bool, &pending_basic_save, true, .release);
+}
+
+/// 供语音/MCP/FC 工具实时调节音量并触发提示音与延迟 NVS 落盘
+pub fn requestVolume(val: u8) void {
+    const clamped = @min(val, 100);
+    config.settings.volume = clamped;
+    @atomicStore(bool, &pending_volume_beep, true, .release);
+    @atomicStore(bool, &pending_basic_save, true, .release);
+}
+
+pub fn takePendingVolumeBeep() bool {
+    return @atomicRmw(bool, &pending_volume_beep, .Xchg, false, .acq_rel);
+}
+
+pub fn takePendingBasicSave() bool {
+    return @atomicRmw(bool, &pending_basic_save, .Xchg, false, .acq_rel);
+}
+
+pub fn takePendingIrSlot() ?usize {
+    const raw = @atomicRmw(u8, &pending_ir_slot, .Xchg, 0xFF, .acq_rel);
+    return if (raw == 0xFF) null else @as(usize, raw);
+}
+
+pub fn takePendingIrNec() ?IrNecCmd {
+    const val = @atomicRmw(u32, &pending_ir_nec, .Xchg, 0, .acq_rel);
+    if ((val & 0x10000) == 0) return null;
+    return .{
+        .addr = @truncate((val >> 8) & 0xFF),
+        .cmd = @truncate(val & 0xFF),
+    };
+}
+
+pub fn takePendingIrTest() ?IrTestCmd {
+    const val = @atomicRmw(u32, &pending_ir_test, .Xchg, 0, .acq_rel);
+    if ((val & 0x10000) == 0) return null;
+    return .{
+        .kind = @truncate((val >> 8) & 0xFF),
+        .brand = @truncate(val & 0xFF),
+    };
+}
+
+pub fn takePendingLearn(name_out: *[24]u8) ?IrLearnReq {
+    const raw = @atomicRmw(u8, &learn_req_slot, .Xchg, 0xFF, .acq_rel);
+    if (raw == 0xFF) return null;
+    const n = @min(learn_req_name_len, name_out.len);
+    @memcpy(name_out[0..n], learn_req_name[0..n]);
+    return .{
+        .slot = raw,
+        .name = name_out[0..n],
+    };
+}
+
+pub fn takePendingSysAction() SysAction {
+    const raw = @atomicRmw(u8, &pending_sys_action, .Xchg, 0, .acq_rel);
+    return std.enums.fromInt(SysAction, raw) orelse .none;
+}
+
+/// 启动内嵌 HTTP 控制台 (端口 80)
+pub fn start() !void {
+    try os.spawn(httpServerTask, "zig_http", 6144, 4);
+    log.info("全功能 Web 控制台已启动 (HTTP :80 -> http://minibot.local/)", .{});
+}
+
+// 静态缓冲区（放 BSS，零任务栈占用）
+var http_req_buf: [2048]u8 = undefined;
+var http_json_buf: [2560]u8 = undefined;
+var http_scan_aps: [12]wifi.ScannedAp = undefined;
+
+// ======================== HTTP 服务器任务 ========================
+
+fn httpServerTask(_: ?*anyopaque) callconv(.c) void {
+    net.tcpListen(80);
+    log.info("HTTP :80 纯 Zig 监听就绪", .{});
+
+    while (true) {
+        const client = net.tcpAccept(80, 1000) orelse continue;
+        handleHttpClient(client, &http_req_buf);
+        net.tcpClose(client);
+    }
+}
+
+fn handleHttpClient(fd: usize, buf: []u8) void {
+    const n = net.tcpRecv(fd, buf[0 .. buf.len - 1], 2000) catch return;
+    if (n == 0) return;
+    const req = buf[0..n];
+
+    const line_end = std.mem.indexOf(u8, req, "\r\n") orelse return;
+    var parts = std.mem.tokenizeScalar(u8, req[0..line_end], ' ');
+    const method = parts.next() orelse return;
+    const full_path = parts.next() orelse return;
+    const path = if (std.mem.indexOfScalar(u8, full_path, '?')) |q| full_path[0..q] else full_path;
+    const body = if (std.mem.indexOf(u8, req, "\r\n\r\n")) |idx| req[idx + 4 ..] else "";
+    log.info("HTTP {s} {s}", .{ method, path });
+
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/")) {
+        sendResponse(fd, "200 OK", "text/html; charset=utf-8", index_html);
+        return;
+    }
+
+    // 登录接口：校验 PIN 并下发 HttpOnly Cookie（带防暴力破解 10 秒锁定）
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/login")) {
+        const now = os.nowMs();
+        if (login_limiter.isLocked(now)) {
+            sendResponse(fd, "429 Too Many Requests", "application/json", "{\"ok\":false,\"msg\":\"尝试过多，请 10 秒后再试\"}");
+            return;
+        }
+        var p_buf: [24]u8 = undefined;
+        const pin = extractFormField(body, "pin", &p_buf) orelse "";
+        if (!auth.verifyPin(pin, config.settings.webPin())) {
+            login_limiter.recordFailure(now);
+            sendResponse(fd, "401 Unauthorized", "application/json", "{\"ok\":false,\"auth_required\":true,\"msg\":\"PIN 不正确\"}");
+            return;
+        }
+        login_limiter.recordSuccess();
+        var cookie_buf: [96]u8 = undefined;
+        const cookie_hdr = std.fmt.bufPrint(&cookie_buf, "Set-Cookie: mb_pin={s}; Path=/; HttpOnly; SameSite=Strict\r\n", .{pin}) catch "";
+        sendResponseWithHeaders(fd, "200 OK", "application/json", cookie_hdr, "{\"ok\":true}");
+        return;
+    }
+
+    // 除首页与 /api/login 外，所有 /api/* 均强制校验 PIN
+    if (std.mem.startsWith(u8, path, "/api/") and !auth.isAuthorized(req, config.settings.webPin())) {
+        sendResponse(fd, "401 Unauthorized", "application/json", "{\"ok\":false,\"auth_required\":true}");
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/api/status")) {
+        const json = status_json.buildStatusJson(
+            &http_json_buf,
+            @atomicLoad(u8, &current_mood_raw, .acquire),
+            @atomicLoad(u32, &uptime_seconds, .acquire),
+            @atomicLoad(i32, &last_reset_reason, .acquire),
+            @atomicLoad(i8, &learning_active_slot, .acquire),
+        );
+        sendResponse(fd, "200 OK", "application/json", json);
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/api/wifi/scan")) {
+        const cnt = wifi.scanNearby(&http_scan_aps) catch {
+            sendResponse(fd, "500 Internal Server Error", "application/json", "{\"aps\":[]}");
+            return;
+        };
+        var pos: usize = 0;
+        appendSlice(&http_json_buf, &pos, "{\"aps\":[");
+        for (0..cnt) |idx| {
+            if (idx > 0) appendSlice(&http_json_buf, &pos, ",");
+            appendSlice(&http_json_buf, &pos, "{\"ssid\":\"");
+            appendJsonEscaped(&http_json_buf, &pos, http_scan_aps[idx].ssidSlice());
+            appendFmt(&http_json_buf, &pos, "\",\"rssi\":{d},\"open\":{s}}}", .{
+                http_scan_aps[idx].rssi,
+                if (http_scan_aps[idx].open) "true" else "false",
+            });
+        }
+        appendSlice(&http_json_buf, &pos, "]}");
+        sendResponse(fd, "200 OK", "application/json", http_json_buf[0..pos]);
+        return;
+    }
+
+    if (std.mem.eql(u8, method, "POST")) {
+        if (std.mem.eql(u8, path, "/api/wifi")) {
+            var ssid_raw: [64]u8 = undefined;
+            var pass_raw: [128]u8 = undefined;
+            const ssid = extractFormField(body, "ssid", &ssid_raw) orelse {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"请输入 Wi-Fi 名称\"}");
+                return;
+            };
+            const pass = extractFormField(body, "pass", &pass_raw) orelse "";
+            wifi.saveAndConnect(ssid, pass) catch {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"保存或连接失败\"}");
+                return;
+            };
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true,\"msg\":\"已保存，正在连接 Wi-Fi...\"}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/ble")) {
+            var v_buf: [8]u8 = undefined;
+            const on = std.mem.eql(u8, extractFormField(body, "on", &v_buf) orelse "1", "1");
+            config.settings.ble_enabled = on;
+            ble.setEnabled(on);
+            config.saveBasic() catch {};
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/display")) {
+            var b_buf: [8]u8 = undefined;
+            var v_buf: [8]u8 = undefined;
+            if (extractFormField(body, "brightness", &b_buf)) |bs| {
+                const val = @min(std.fmt.parseInt(u8, bs, 10) catch 100, 100);
+                config.settings.brightness = val;
+                @atomicStore(u8, &pending_brightness_raw, val, .release);
+            }
+            if (extractFormField(body, "volume", &v_buf)) |vs| {
+                const new_vol = @min(std.fmt.parseInt(u8, vs, 10) catch 80, 100);
+                if (new_vol != config.settings.volume) {
+                    config.settings.volume = new_vol;
+                    @atomicStore(bool, &pending_volume_beep, true, .release);
+                }
+            }
+            @atomicStore(bool, &pending_basic_save, true, .release);
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/mood")) {
+            var m_buf: [32]u8 = undefined;
+            const m_str = extractFormField(body, "mood", &m_buf) orelse "";
+            if (parseMood(m_str)) |m| {
+                @atomicStore(u8, &pending_mood_raw, @backingInt(m), .release);
+                sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            } else {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false}");
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/say")) {
+            var t_buf: [128]u8 = undefined;
+            const txt = extractFormField(body, "text", &t_buf) orelse "";
+            if (voice.requestSay(txt)) {
+                sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            } else {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"语音服务未连接\"}");
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/ptt")) {
+            voice.toggleListen();
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/ir/learn")) {
+            var s_buf: [8]u8 = undefined;
+            var n_buf: [32]u8 = undefined;
+            const slot = std.fmt.parseInt(u8, extractFormField(body, "slot", &s_buf) orelse "0", 10) catch 0;
+            if (slot >= config.max_ir_slots) {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"槽位无效\"}");
+                return;
+            }
+            const name = extractFormField(body, "name", &n_buf) orelse "未命名按键";
+            const nlen = @min(name.len, learn_req_name.len);
+            @memcpy(learn_req_name[0..nlen], name[0..nlen]);
+            learn_req_name_len = nlen;
+            @atomicStore(u8, &learn_req_slot, slot, .release);
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true,\"msg\":\"请在 10 秒内对准桌宠按一下遥控器\"}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/ir/send")) {
+            var s_buf: [8]u8 = undefined;
+            if (extractFormField(body, "slot", &s_buf)) |ss| {
+                const slot = std.fmt.parseInt(u8, ss, 10) catch 0xFF;
+                if (slot < config.max_ir_slots) {
+                    @atomicStore(u8, &pending_ir_slot, slot, .release);
+                    sendResponse(fd, "200 OK", "application/json", "{\"ok\":true,\"msg\":\"已发射学习波形\"}");
+                    return;
+                }
+            }
+            var a_buf: [16]u8 = undefined;
+            var c_buf: [16]u8 = undefined;
+            const addr_val = std.fmt.parseInt(u8, extractFormField(body, "addr", &a_buf) orelse "00", 16) catch 0x00;
+            const cmd_val = std.fmt.parseInt(u8, extractFormField(body, "cmd", &c_buf) orelse "45", 16) catch 0x45;
+            @atomicStore(u32, &pending_ir_nec, 0x10000 | (@as(u32, addr_val) << 8) | @as(u32, cmd_val), .release);
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true,\"msg\":\"已发射 NEC 红外码\"}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/ir/delete")) {
+            var s_buf: [8]u8 = undefined;
+            const slot = std.fmt.parseInt(usize, extractFormField(body, "slot", &s_buf) orelse "99", 10) catch 99;
+            config.deleteIrSlot(slot) catch {};
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/ir/device/add")) {
+            var k_buf: [8]u8 = undefined;
+            var b_buf: [8]u8 = undefined;
+            var n_buf: [32]u8 = undefined;
+            const kind = std.fmt.parseInt(u8, extractFormField(body, "kind", &k_buf) orelse "0", 10) catch 0;
+            const brand = std.fmt.parseInt(u8, extractFormField(body, "brand", &b_buf) orelse "0", 10) catch 0;
+            const name = extractFormField(body, "name", &n_buf) orelse "家电";
+            _ = config.addIrDevice(kind, brand, name) catch {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"设备数量已达上限\"}");
+                return;
+            };
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/ir/device/delete")) {
+            var i_buf: [8]u8 = undefined;
+            const id = std.fmt.parseInt(usize, extractFormField(body, "id", &i_buf) orelse "99", 10) catch 99;
+            config.deleteIrDevice(id) catch {};
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/ir/device/test")) {
+            var k_buf: [8]u8 = undefined;
+            var b_buf: [8]u8 = undefined;
+            const kind = std.fmt.parseInt(u8, extractFormField(body, "kind", &k_buf) orelse "0", 10) catch 0;
+            const brand = std.fmt.parseInt(u8, extractFormField(body, "brand", &b_buf) orelse "0", 10) catch 0;
+            @atomicStore(u32, &pending_ir_test, 0x10000 | (@as(u32, kind) << 8) | @as(u32, brand), .release);
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/server")) {
+            var p_buf: [16]u8 = undefined;
+            var m_buf: [16]u8 = undefined;
+            var u_buf: [160]u8 = undefined;
+            var t_buf: [160]u8 = undefined;
+            const proto = if (extractFormField(body, "proto", &p_buf)) |ps|
+                (std.enums.fromInt(config.ServerProto, std.fmt.parseInt(u8, ps, 10) catch 0) orelse .xiaozhi)
+            else
+                config.settings.server_proto;
+            const rt_mode = if (extractFormField(body, "rt_mode", &m_buf)) |ms|
+                (std.enums.fromInt(config.RealtimeMode, std.fmt.parseInt(u8, ms, 10) catch 0) orelse .pipeline)
+            else
+                config.settings.realtime_mode;
+            const url = extractFormField(body, "url", &u_buf);
+            const token = extractFormField(body, "token", &t_buf) orelse "";
+            config.saveServer(proto, rt_mode, url, token) catch {
+                sendResponse(fd, "500 Internal Server Error", "application/json", "{\"ok\":false}");
+                return;
+            };
+            var pin_buf: [100]u8 = undefined;
+            if (extractFormField(body, "cert_sha256", &pin_buf)) |hex| {
+                config.saveTlsPin(hex) catch {
+                    sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"证书 SHA-256 指纹格式错误\"}");
+                    return;
+                };
+            }
+            voice.requestReconnect();
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/pin")) {
+            var np_buf: [24]u8 = undefined;
+            const new_pin = extractFormField(body, "pin", &np_buf) orelse "";
+            config.saveWebPin(new_pin) catch {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"PIN 须为 4~16 位可见字符\"}");
+                return;
+            };
+            var cookie_buf: [96]u8 = undefined;
+            const cookie_hdr = std.fmt.bufPrint(&cookie_buf, "Set-Cookie: mb_pin={s}; Path=/; HttpOnly; SameSite=Strict\r\n", .{new_pin}) catch "";
+            sendResponseWithHeaders(fd, "200 OK", "application/json", cookie_hdr, "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/wake/enroll")) {
+            voice.startWakeEnroll();
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/wake/clear")) {
+            voice.cancelWakeEnroll();
+            config.clearWakeTemplates();
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/reboot")) {
+            @atomicStore(u8, &pending_sys_action, @backingInt(SysAction.reboot), .release);
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true,\"msg\":\"设备正在重启...\"}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/factory_reset")) {
+            @atomicStore(u8, &pending_sys_action, @backingInt(SysAction.factory_reset), .release);
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true,\"msg\":\"正在清空配置并重启...\"}");
+            return;
+        }
+    }
+
+    sendResponse(fd, "404 Not Found", "text/plain", "Not Found");
+}
+
+// ======================== 编译期嵌入单页控制台 HTML ========================
+
+const index_html = @embedFile("web_ui.html");

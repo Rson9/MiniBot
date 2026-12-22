@@ -2,20 +2,25 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const idf = @import("esp_idf");
-const sys = idf.sys;
+const idf = @import("idf_min.zig");
+const hal_sys = @import("hal/sys.zig");
 
 const board = @import("board.zig");
+const os = @import("os.zig");
 const gpio = @import("hal/gpio.zig");
-const st7789 = @import("st7789.zig");
-const pet_face = @import("pet_face.zig");
-const ir = @import("ir.zig");
-const audio = @import("audio.zig");
-const config = @import("config.zig");
-const wifi = @import("wifi.zig");
-const ble = @import("ble.zig");
-const web = @import("web.zig");
-const voice = @import("voice.zig");
+const st7789 = @import("drivers/st7789.zig");
+const pet_face = @import("ui/pet_face.zig");
+const pin_overlay = @import("ui/pin_overlay.zig");
+const ir = @import("drivers/ir.zig");
+const audio = @import("drivers/audio.zig");
+const kv = @import("storage/kv.zig");
+const config = @import("storage/config.zig");
+const wifi = @import("net/wifi.zig");
+const ble = @import("net/ble.zig");
+const web = @import("web/server.zig");
+const mdns = @import("net/mdns.zig");
+const net = @import("net/stack.zig");
+const voice = @import("voice/client.zig");
 
 comptime {
     @export(&appMain, .{ .name = "app_main" });
@@ -28,27 +33,20 @@ fn appMain() callconv(.c) void {
 }
 
 fn run() !void {
-    const rst = sys.esp_reset_reason();
+    const rst = hal_sys.resetReasonCode();
     web.setResetReason(@intCast(rst));
-    log.info("=== MiniBot 启动 (reset={s}/{d}) ===", .{ web.resetReasonName(@intCast(rst)), rst });
+    log.info("=== MiniBot 启动 (reset={s}/{d}) ===", .{ hal_sys.resetReasonName(@intCast(rst)), rst });
     log.info("Zig {s} | CPU: {s}", .{ @as([]const u8, builtin.zig_version_string), builtin.cpu.model.name });
 
-    // 1. 初始化 NVS 并加载持久化配置 (蓝牙/亮度/音量/AI/红外码本)
-    const nvs_ret = sys.nvs_flash_init();
-    if (nvs_ret == sys.ESP_ERR_NVS_NO_FREE_PAGES or nvs_ret == sys.ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        try idf.err.espCheckError(sys.nvs_flash_erase());
-        try idf.err.espCheckError(sys.nvs_flash_init());
-    } else {
-        try idf.err.espCheckError(nvs_ret);
-    }
+    // 1. 初始化纯 Zig 掉电安全 Flash KV 并加载持久化配置 (蓝牙/亮度/音量/AI/红外码本)
+    try kv.init();
     config.loadAll();
 
     // 2. 强制从 8MB Octal PSRAM 分配 240x240 RGB565 帧缓冲 (115 KB)，把宝贵的内部 SRAM 全留给 Wi-Fi / BLE / DMA
-    var heap = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
-    const allocator = heap.allocator();
+    const allocator = idf.PsramAllocator.allocator();
     const fb = try allocator.alloc(u16, st7789.pixel_count);
     defer allocator.free(fb);
-    log.info("帧缓冲就绪 (115 KB)，剩余可用内存: {d} KB", .{heap.freeSize() / 1024});
+    log.info("帧缓冲就绪 (115 KB)，剩余可用内存: {d} KB", .{idf.PsramAllocator.freeSize() / 1024});
 
     // 3. 初始化 1.54 寸 ST7789 彩屏 (纯 Zig 裸机 SPI2 + LEDC 5kHz PWM 调光)
     const screen = st7789.St7789.init();
@@ -68,18 +66,23 @@ fn run() !void {
     const ir_dev = ir.IrTransceiver.init();
     log.info("红外裸机 RMT 就绪 (TX=GPIO{d}, RX=GPIO{d})", .{ board.ir.pin_tx, board.ir.pin_rx });
 
-    // 6. 连接 Wi-Fi (优先 NVS -> 回退 board.zig -> 无配置自动开热点 MiniBot-Setup)
+    // 6. 连接 Wi-Fi (优先 NVS -> 回退 board.zig -> 无配置时保持待 BLE 配网态)
     wifi.initAndConnect() catch |err| {
         log.warn("Wi-Fi 初始化失败: {s}", .{@errorName(err)});
     };
 
-    // 7. 启动纯 Zig 全功能内嵌 Web 控制台 (HTTP :80 + Captive Portal DNS :53)
+    // 7. 启动纯 Zig 局域网 Web 控制台 (HTTP :80) 与 mDNS 响应器 (http://minibot.local/)
     web.start() catch |err| {
         log.warn("Web 控制台启动失败: {s}", .{@errorName(err)});
     };
+    mdns.start() catch |err| {
+        log.warn("mDNS 启动失败: {s}", .{@errorName(err)});
+    };
 
-    // 8. 启动蓝牙 BLE (NimBLE)：仅在非配网模式下启动，配网时让 Wi-Fi SoftAP 独占射频
-    if (!wifi.isApActive()) {
+    // 8. 启动蓝牙 BLE (NimBLE)：未配网时自动开启商业级纯 BLE 配网；已配网时按配置按需启动
+    if (wifi.getState() == .unconfigured) {
+        ble.enterProvisioning();
+    } else {
         ble.init(config.settings.ble_enabled) catch |err| {
             log.warn("BLE 蓝牙初始化失败: {s}", .{@errorName(err)});
         };
@@ -101,7 +104,7 @@ fn run() !void {
     var boot_hold_frames: u32 = 0;
     var boot_long_triggered = false;
     var was_touch = touch_pin.read();
-    var ap_close_countdown: u32 = 0;
+    var ble_prov_close_countdown: u32 = 0;
     var basic_save_countdown: u32 = 0;
 
     // 红外学习状态机 (10 秒窗口)
@@ -207,7 +210,8 @@ fn run() !void {
             }
         }
 
-        // 响应 BLE / Web / 语音服务表情切换
+        // 响应 BLE / Web / 语音服务表情切换，以及 BLE 异步 Wi-Fi 扫描/状态推送
+        ble.pollTasks();
         if (ble.takePendingMood()) |m| face.mood = m;
         if (web.takePendingMood()) |m| face.mood = m;
         if (voice.takePendingMood()) |m| face.mood = m;
@@ -217,37 +221,48 @@ fn run() !void {
             .none => {},
             .reboot => {
                 log.warn("收到 Web 重启指令，即将重启...", .{});
-                idf.rtos.Task.delayMs(300);
-                sys.esp_restart();
+                os.sleepMs(300);
+                hal_sys.reboot();
             },
             .factory_reset => {
-                idf.rtos.Task.delayMs(300);
+                os.sleepMs(300);
                 config.factoryReset();
             },
         }
 
-        // 刚连上家庭 Wi-Fi：切开心表情，5 秒后自动关闭配网热点省电
+        // 刚连上家庭 Wi-Fi：切开心表情、广播 mDNS (minibot.local) 并经由 BLE 实时推送局域网 IP，5 秒后自动退出 BLE 配网
         if (wifi.takeJustConnected()) {
             face.mood = .happy;
-            if (wifi.isApActive()) ap_close_countdown = 150;
+            net.sendMdnsAnnounce();
+            ble.notifyStatus();
+            if (ble.isProvisioning()) ble_prov_close_countdown = 150;
         }
-        if (ap_close_countdown > 0) {
-            ap_close_countdown -= 1;
-            if (ap_close_countdown == 0) {
-                wifi.stopProvisioningAp();
-                if (config.settings.ble_enabled) ble.setEnabled(true);
+        if (wifi.takeJustFailed()) |_| {
+            if (ble.isProvisioning()) {
+                ble.notifyStatus();
+            } else {
+                // 连网连续失败 3 次（如换了路由器/密码错误）：自动呼出 3 分钟 BLE 配网窗口并显示屏幕 PIN
+                ble.enterProvisioning();
+                face.mood = .listening;
+            }
+        }
+        if (ble_prov_close_countdown > 0) {
+            ble_prov_close_countdown -= 1;
+            if (ble_prov_close_countdown == 0) {
+                ble.exitProvisioning(config.settings.ble_enabled);
             }
         }
 
-        // BOOT 键保留兜底：长按 3 秒呼出配网热点，短按切表情
+        // BOOT 键：长按 3 秒进入商业级 BLE 配网模式，短按唤醒/切表情
         const boot_now = !boot_btn.read();
         if (boot_now) {
             boot_hold_frames += 1;
             if (boot_hold_frames == 90 and !boot_long_triggered) {
                 boot_long_triggered = true;
-                ap_close_countdown = 0;
-                wifi.startProvisioningAp() catch {};
+                ble_prov_close_countdown = 0;
+                ble.enterProvisioning();
                 face.mood = .listening;
+                snd.triggerBeep();
             }
         } else {
             if (was_boot and !boot_long_triggered and boot_hold_frames >= 1) {
@@ -278,15 +293,18 @@ fn run() !void {
 
         web.setCurrentMood(face.mood);
         face.render(fb);
+        if (ble.isProvisioning()) {
+            pin_overlay.drawPinBanner(fb, config.settings.webPin());
+        }
         screen.flush(fb);
 
-        idf.rtos.Task.delayMs(33);
+        os.sleepMs(33);
     }
 }
 
-pub const panic = idf.esp_panic.panic;
+pub const panic = idf.panic;
 const log = std.log.scoped(.pet);
 pub const std_options: std.Options = .{
     .log_level = .info,
-    .logFn = idf.log.espLogFn,
+    .logFn = idf.stdLogFn,
 };

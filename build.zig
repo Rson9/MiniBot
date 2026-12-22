@@ -11,70 +11,12 @@ pub fn build(b: *std.Build) void {
         .abi = .none,
     });
 
-    // 构建精简的 esp_idf Zig 绑定模块 (GPIO / SPI / RMT 已改为自研纯 Zig 裸机 HAL)
-    const sys_mod = b.createModule(.{
-        .root_source_file = b.path("imports/idf-sys.zig"),
-    });
-    const err_mod = b.createModule(.{
-        .root_source_file = b.path("imports/error.zig"),
-        .imports = &.{.{ .name = "sys", .module = sys_mod }},
-    });
-    const log_mod = b.createModule(.{
-        .root_source_file = b.path("imports/logger.zig"),
-        .imports = &.{.{ .name = "sys", .module = sys_mod }},
-    });
-    const heap_mod = b.createModule(.{
-        .root_source_file = b.path("imports/heap.zig"),
-        .imports = &.{.{ .name = "sys", .module = sys_mod }},
-    });
-    const hw_support_mod = b.createModule(.{
-        .root_source_file = b.path("imports/hw_support.zig"),
-        .imports = &.{.{ .name = "sys", .module = sys_mod }},
-    });
-    const panic_mod = b.createModule(.{
-        .root_source_file = b.path("imports/panic.zig"),
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "hw_support", .module = hw_support_mod },
-        },
-    });
-    const rtos_mod = b.createModule(.{
-        .root_source_file = b.path("imports/rtos.zig"),
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "error", .module = err_mod },
-        },
-    });
-    const i2s_mod = b.createModule(.{
-        .root_source_file = b.path("imports/i2s.zig"),
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "error", .module = err_mod },
-        },
-    });
-
-    const esp_idf_mod = b.createModule(.{
-        .root_source_file = b.path("src/esp_idf.zig"),
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "error", .module = err_mod },
-            .{ .name = "log", .module = log_mod },
-            .{ .name = "heap", .module = heap_mod },
-            .{ .name = "panic", .module = panic_mod },
-            .{ .name = "rtos", .module = rtos_mod },
-            .{ .name = "i2s", .module = i2s_mod },
-        },
-    });
-
-    // 1. 用 Zig 编译桌宠目标文件 app_zig.o
+    // 1. 用 Zig 编译桌宠目标文件 app_zig.o（零外部 IDF 绑定模块，2.35 MB imports/ 已彻底移除）
     const app_mod = b.createModule(.{
         .root_source_file = b.path("src/app.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{
-            .{ .name = "esp_idf", .module = esp_idf_mod },
-        },
     });
     const app_obj = b.addObject(.{
         .name = "app_zig",
@@ -97,11 +39,15 @@ pub fn build(b: *std.Build) void {
     // 3. 用 esptool 生成 ESP32-S3 固件 minibot.bin
     const bin_cmd = b.addSystemCommand(&.{
         "esptool",
-        "--chip",       "esp32s3",
+        "--chip",
+        "esp32s3",
         "elf2image",
-        "--flash-mode", "dio",
-        "--flash-freq", "80m",
-        "--flash-size", "16MB",
+        "--flash-mode",
+        "dio",
+        "--flash-freq",
+        "80m",
+        "--flash-size",
+        "16MB",
         "-o",
     });
     const bin_file = bin_cmd.addOutputFileArg("minibot.bin");
@@ -116,21 +62,30 @@ pub fn build(b: *std.Build) void {
     const port = b.option([]const u8, "port", "串口设备路径，如 /dev/cu.usbmodem1101");
     const flash_cmd = b.addSystemCommand(&.{
         "esptool",
-        "--chip",   "esp32s3",
-        "-b",       "460800",
-        "--before", "default-reset",
-        "--after",  "hard-reset",
+        "--chip",
+        "esp32s3",
+        "-b",
+        "921600",
+        "--before",
+        "default-reset",
+        "--after",
+        "hard-reset",
     });
     if (port) |p| {
         flash_cmd.addArgs(&.{ "-p", p });
     }
     flash_cmd.addArgs(&.{
         "write-flash",
-        "--flash-mode", "dio",
-        "--flash-freq", "80m",
-        "--flash-size", "16MB",
-        "0x0",          "libs/esp32s3/boot/bootloader.bin",
-        "0x8000",       "libs/esp32s3/boot/partition-table.bin",
+        "--flash-mode",
+        "dio",
+        "--flash-freq",
+        "80m",
+        "--flash-size",
+        "16MB",
+        "0x0",
+        "libs/esp32s3/boot/bootloader.bin",
+        "0x8000",
+        "libs/esp32s3/boot/partition-table.bin",
         "0x10000",
     });
     flash_cmd.addFileArg(bin_file);
@@ -140,7 +95,7 @@ pub fn build(b: *std.Build) void {
 
     // 5. `zig build preview` 本机软件测试：直接渲染 5 种桌宠表情到 zig-out/pet_preview.bmp
     const pet_face_mod = b.createModule(.{
-        .root_source_file = b.path("src/pet_face.zig"),
+        .root_source_file = b.path("src/ui/pet_face.zig"),
     });
     const preview_exe = b.addExecutable(.{
         .name = "preview_face",
