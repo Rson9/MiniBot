@@ -237,6 +237,15 @@ fn run() !void {
             ble.notifyStatus();
             if (ble.isProvisioning()) ble_prov_close_countdown = 150;
         }
+        if (wifi.takeJustFailed()) |_| {
+            if (ble.isProvisioning()) {
+                ble.notifyStatus();
+            } else {
+                // 连网连续失败 3 次（如换了路由器/密码错误）：自动呼出 3 分钟 BLE 配网窗口并显示屏幕 PIN
+                ble.enterProvisioning();
+                face.mood = .listening;
+            }
+        }
         if (ble_prov_close_countdown > 0) {
             ble_prov_close_countdown -= 1;
             if (ble_prov_close_countdown == 0) {

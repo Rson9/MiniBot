@@ -33,7 +33,11 @@ var g_rx_notify_task: ?os.TaskHandle = null;
 pub fn init(alloc: std.mem.Allocator) !void {
     if (!is_esp) return;
     g_rx_ring = try alloc.alloc(RxSlot, rx_ring_cap);
-    _ = esp_l2.esp_wifi_internal_reg_rxcb(wifi_if_sta, wifiRxCallback);
+}
+
+pub fn setRxEnabled(enabled: bool) void {
+    if (!is_esp) return;
+    _ = esp_l2.esp_wifi_internal_reg_rxcb(wifi_if_sta, if (enabled) wifiRxCallback else null);
 }
 
 pub fn setRxNotifyTask(task: ?os.TaskHandle) void {
@@ -79,11 +83,12 @@ pub fn popRx() void {
     @atomicStore(usize, &g_rx_r, r +% 1, .release);
 }
 
+var g_tx_tmp: [proto.max_frame_len]u8 = undefined;
+
 pub fn sendRawFrame(frame: []const u8) void {
     if (!is_esp or frame.len == 0 or frame.len > proto.max_frame_len) return;
-    var tmp: [proto.max_frame_len]u8 = undefined;
-    @memcpy(tmp[0..frame.len], frame);
-    _ = esp_l2.esp_wifi_internal_tx(wifi_if_sta, &tmp, @intCast(frame.len));
+    @memcpy(g_tx_tmp[0..frame.len], frame);
+    _ = esp_l2.esp_wifi_internal_tx(wifi_if_sta, &g_tx_tmp, @intCast(frame.len));
 }
 
 // ======================== ARP 缓存表 (8 槽) ========================

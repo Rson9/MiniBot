@@ -38,7 +38,11 @@ pub const FeatureExtractor = struct {
 
     pub fn init() FeatureExtractor {
         var self: FeatureExtractor = undefined;
+        self.initInPlace();
+        return self;
+    }
 
+    pub fn initInPlace(self: *FeatureExtractor) void {
         // 1. Hann 窗
         const inv_n = 2.0 * std.math.pi / @as(f32, @floatFromInt(fft_size - 1));
         for (0..fft_size) |i| {
@@ -64,18 +68,17 @@ pub const FeatureExtractor = struct {
                 self.dct_cos[k][n] = @cos((std.math.pi * kf * (nf + 0.5)) / m_f);
             }
         }
-        return self;
     }
 
-    /// 从 512 点 16-bit PCM 计算一帧 12 维浮点 MFCC
-    pub fn computeFrame(self: *const FeatureExtractor, pcm: []const i16, out: *[mfcc_dim]f32) void {
+    /// 从 512 点 16-bit PCM 计算一帧 20 维浮点 Log-Mel 能量谱（与 tools/train_vad_dtd.py 逐行对齐）
+    pub fn computeLogMel(self: *const FeatureExtractor, pcm: []const i16, log_mel: *[num_mel_bins]f32) void {
         var re: [fft_size]f32 = undefined;
         var im: [fft_size]f32 = @splat(0);
 
         const inv_i16: f32 = 1.0 / 32768.0;
         const n = @min(pcm.len, fft_size);
         for (0..n) |i| {
-            // 简单预加重 (0.97) 突出高频辅音，提升中英文唤醒词区分度
+            // 简单预加重 (0.97) 突出高频辅音，提升中英文唤醒词与人声区分度
             const cur = @as(f32, @floatFromInt(pcm[i])) * inv_i16;
             const prev = if (i > 0) @as(f32, @floatFromInt(pcm[i - 1])) * inv_i16 else cur;
             re[i] = (cur - 0.97 * prev) * self.hann[i];
@@ -87,7 +90,6 @@ pub const FeatureExtractor = struct {
         fftRadix2(&re, &im);
 
         // 功率谱 -> 20 通道三角形 Mel 能量 -> log
-        var log_mel: [num_mel_bins]f32 = undefined;
         for (0..num_mel_bins) |m| {
             const left = self.mel_bins[m];
             const center = self.mel_bins[m + 1];
@@ -112,6 +114,12 @@ pub const FeatureExtractor = struct {
             }
             log_mel[m] = @log(energy + 1e-6);
         }
+    }
+
+    /// 从 512 点 16-bit PCM 计算一帧 12 维浮点 MFCC
+    pub fn computeFrame(self: *const FeatureExtractor, pcm: []const i16, out: *[mfcc_dim]f32) void {
+        var log_mel: [num_mel_bins]f32 = undefined;
+        self.computeLogMel(pcm, &log_mel);
 
         // DCT-II -> 12 维 MFCC
         for (0..mfcc_dim) |k| {
@@ -135,7 +143,16 @@ pub const WakeDetector = struct {
     pcm_fill: usize = 0,
 
     pub fn init() WakeDetector {
-        return .{ .fe = FeatureExtractor.init() };
+        var d: WakeDetector = undefined;
+        d.initInPlace();
+        return d;
+    }
+
+    pub fn initInPlace(self: *WakeDetector) void {
+        self.fe.initInPlace();
+        self.frame_count = 0;
+        @memset(&self.pcm_ring, 0);
+        self.pcm_fill = 0;
     }
 
     pub fn resetUtterance(self: *WakeDetector) void {

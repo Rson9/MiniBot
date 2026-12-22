@@ -429,6 +429,8 @@ esp_efuse_startup_include_func
 -u
 esp_security_init_include_impl
 -u
+mbedtls_psa_crypto_init_include_impl
+-u
 esp_flash_spi_init_include_func
 -u
 ld_include_highint_hdl

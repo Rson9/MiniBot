@@ -15,6 +15,7 @@ const audio = @import("../drivers/audio.zig");
 const dsp = @import("../audio/dsp.zig");
 const kws = @import("../audio/kws.zig");
 const kws_cnn = @import("../audio/kws_cnn.zig");
+const vad_dtd = @import("../audio/vad_dtd.zig");
 const opus = @import("../audio/opus.zig");
 const tools = @import("tools.zig");
 const pet_face = @import("../ui/pet_face.zig");
@@ -96,7 +97,7 @@ pub fn start(snd: *audio.Audio, ir_dev: *const ir.IrTransceiver) !void {
     g_ir = ir_dev;
     // 将重负载音频 DSP + KWS + Opus + WS 绑定到独立 CPU Core 1，
     // 让 Core 0 专心跑 Wi-Fi / TCP / 30FPS 屏幕动效与按键，彻底消除说话时卡顿
-    try os.spawnPinned(voiceTask, "zig_voice", 32768, 2, .core1);
+    try os.spawnPinned(voiceTask, "zig_voice", 20480, 2, .core1);
     log.info("语音客户端任务已启动 (支持小智协议 & OpenAI Realtime)", .{});
 }
 
@@ -178,13 +179,16 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     defer alloc.free(pcm_out);
     const frontend = alloc.create(dsp.AudioFrontEnd) catch return;
     defer alloc.destroy(frontend);
-    frontend.* = .{};
+    frontend.initInPlace();
     const detector = alloc.create(kws.WakeDetector) catch return;
     defer alloc.destroy(detector);
-    detector.* = kws.WakeDetector.init();
+    detector.initInPlace();
     const cnn_det = alloc.create(kws_cnn.CnnWakeDetector) catch return;
     defer alloc.destroy(cnn_det);
-    cnn_det.* = .{};
+    @memset(std.mem.asBytes(cnn_det), 0);
+    const vad_det = alloc.create(vad_dtd.VadDtdDetector) catch return;
+    defer alloc.destroy(vad_det);
+    vad_det.initInPlace();
     var opus_enc = opus.Encoder.init(alloc) catch return;
     defer opus_enc.deinit();
     var opus_dec = opus.Decoder.init(alloc) catch return;
@@ -226,7 +230,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
         const rt_mode = config.settings.realtime_mode;
         log.info("正在连接语音服务 ({s}/{s}): {s}", .{ @tagName(proto), @tagName(rt_mode), config.settings.serverUrl() });
 
-        session.runSession(alloc, proto, rt_mode, &url, frontend, detector, cnn_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rt_fifo, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
+        session.runSession(alloc, proto, rt_mode, &url, frontend, detector, cnn_det, vad_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rt_fifo, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
 
         @atomicStore(bool, &g_connected, false, .release);
         pushMood(.idle);

@@ -9,6 +9,7 @@ const audio = @import("../drivers/audio.zig");
 const dsp = @import("../audio/dsp.zig");
 const kws = @import("../audio/kws.zig");
 const kws_cnn = @import("../audio/kws_cnn.zig");
+const vad_dtd = @import("../audio/vad_dtd.zig");
 const opus = @import("../audio/opus.zig");
 const ws_mod = @import("../net/ws.zig");
 const client = @import("client.zig");
@@ -32,6 +33,7 @@ pub fn runSession(
     frontend: *dsp.AudioFrontEnd,
     detector: *kws.WakeDetector,
     cnn_det: *kws_cnn.CnnWakeDetector,
+    vad_det: *vad_dtd.VadDtdDetector,
     opus_enc: *opus.Encoder,
     opus_dec: *opus.Decoder,
     opus_acc: []i16,
@@ -221,9 +223,14 @@ pub fn runSession(
         }
 
         const samples = pcm_in[0..samples_read];
+        var raw_mic: [320]i16 = undefined;
+        @memcpy(raw_mic[0..samples.len], samples);
         const ref_samples = ref_in[0..samples_read];
         _ = snd.popSpeakerRef(ref_samples);
         const fe = frontend.process(samples, ref_samples);
+        const nn = vad_det.feedPcm(&detector.fe, raw_mic[0..samples.len], ref_samples, speaking or snd.isPlaying());
+        const is_speech = if (vad_dtd.isBuiltinReady()) (fe.speech and nn.speech) else fe.speech;
+        const nn_barge = vad_dtd.isBuiltinReady() and nn.barge_in;
 
         // 离线唤醒词门控：存在自定义词或内置 MiniBot 权重且处于待机态时，本地匹配，不上传任何音频
         if (!awake and hasAnyWakeWord()) {
@@ -232,7 +239,7 @@ pub fn runSession(
                 woke_now = true;
                 log.info("按键唤醒进入对话", .{});
             } else if (config.wakeTemplateCount() > 0) {
-                if (fe.speech) {
+                if (is_speech) {
                     if (!wake_in_speech) {
                         wake_in_speech = true;
                         detector.resetUtterance();
@@ -299,6 +306,7 @@ pub fn runSession(
             rt_fifo_head = 0;
             rt_fifo_count = 0;
             cnn_det.reset();
+            vad_det.resetBarge();
             pushMood(if (awake) .listening else .idle);
         } else if (tool_mood_frames > 0 and !active_speaking and !thinking) {
             tool_mood_frames -= 1;
@@ -311,7 +319,7 @@ pub fn runSession(
         // 唤醒状态下若超过空闲窗口无对话活动，自动回离线待机省流量并释放云端全双工会话
         if (hasAnyWakeWord()) {
             const idle_limit: u32 = if (proto == .realtime and rt_mode == .realtime) 2000 else 1250; // 原生全双工 40s / 三段式 25s
-            if (fe.speech or active_speaking or listening or thinking or rt_audio_opening) {
+            if (is_speech or active_speaking or listening or thinking or rt_audio_opening) {
                 awake_idle_frames = 0;
             } else {
                 awake_idle_frames += 1;
@@ -335,10 +343,12 @@ pub fn runSession(
 
         switch (proto) {
             .xiaozhi => {
-                // 播音期间检测到用户插话打断或按键打断：立即闭嘴并通知服务端 abort
-                if (active_speaking and (fe.barge_in or ptt)) {
-                    log.info("检测到说话打断，立即停止播音", .{});
+                if (active_speaking and (nn_barge or ptt)) {
+                    log.info("检测到打断 (dtd={}/{d}, ptt={})，立即停止播音", .{
+                        nn_barge, @as(u32, @intFromFloat(nn.barge_prob * 100.0)), ptt,
+                    });
                     snd.abortPlayback();
+                    vad_det.resetBarge();
                     speaking = false;
                     listening = true;
                     silence_frames = 0;
@@ -360,7 +370,7 @@ pub fn runSession(
                     continue;
                 }
 
-                if (!listening and !active_speaking and (ptt or fe.speech)) {
+                if (!listening and !active_speaking and (ptt or is_speech)) {
                     listening = true;
                     silence_frames = 0;
                     opus_acc_fill = 0;
@@ -375,7 +385,7 @@ pub fn runSession(
                 } else if (listening) {
                     if (!xiaozhi.sendXiaozhiOpus(ws, opus_enc, opus_acc, &opus_acc_fill, opus_tx, samples)) return;
 
-                    if (!fe.speech) {
+                    if (!is_speech) {
                         silence_frames += 1;
                     } else {
                         silence_frames = 0;
@@ -406,9 +416,11 @@ pub fn runSession(
                         rt_fifo_head = (rt_fifo_head + trim) % rt_fifo.len;
                         rt_fifo_count = 1920;
                     }
-                    const kws_barge = kws_cnn.isBuiltinReady() and fe.rms > 0.055 and cnn_det.feedPcm(&detector.fe, samples, fe.speech).triggered;
-                    if (fe.barge_in or kws_barge or ptt) {
-                        log.info("Realtime 检测到打断 (voice={}, kws={}, ptt={})，立即停止播音", .{ fe.barge_in, kws_barge, ptt });
+                    // 统一由双通道 Tiny-DTD 模型负责语音打断，配合 BOOT 物理按键，彻底移除冗余能量/唤醒词多头打断源
+                    if (nn_barge or ptt) {
+                        log.info("Realtime 检测到打断 (dtd={}/{d}, ptt={})，立即停止播音", .{
+                            nn_barge, @as(u32, @intFromFloat(nn.barge_prob * 100.0)), ptt,
+                        });
                         if (active_resp_id_len > 0) {
                             @memcpy(ignored_resp_id[0..active_resp_id_len], active_resp_id[0..active_resp_id_len]);
                             ignored_resp_id_len = active_resp_id_len;
@@ -418,11 +430,11 @@ pub fn runSession(
                         was_active_speaking = false;
                         frontend.barge_in_streak = 0;
                         cnn_det.reset();
+                        vad_det.resetBarge();
                         pushMood(.listening);
                         _ = wsSendText(ws, "{\"type\":\"response.cancel\"}");
                         _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
-                        // 按键或喊唤醒词打断时清空预卷并滴一声提示；直接说新指令插话打断时保留 320ms 预卷无缝送给 ASR！
-                        if (ptt or kws_barge) {
+                        if (ptt) {
                             rt_fifo_head = 0;
                             rt_fifo_count = 0;
                             snd.triggerBeep();
@@ -450,37 +462,25 @@ pub fn runSession(
                         _ = wsSendText(ws, "{\"type\":\"input_audio_buffer.clear\"}");
                     } else {
                         thinking_frames += 1;
-                        if (thinking_frames >= 750) { // 15s 兜底恢复
-                            thinking = false;
-                            thinking_frames = 0;
-                            pushMood(.listening);
-                        }
+                        if (thinking_frames >= 750) { thinking = false; thinking_frames = 0; pushMood(.listening); }
                         continue;
                     }
                 }
 
-                // 若因长会话结束或切换刚唤醒尚未激活音频模态，立即发起 session.update 并在后台等待 session.updated
                 if (!rt_audio_ready) {
                     if (!rt_audio_opening) {
-                        if (rt_retry_cooldown > 0) {
-                            rt_retry_cooldown -= 1;
-                        } else {
+                        if (rt_retry_cooldown > 0) { rt_retry_cooldown -= 1; } else {
                             if (!realtime.sendRealtimeAudioUpdate(ws, rt_mode, is_openai_official)) return;
                             rt_audio_opening = true;
                             rt_open_wait_frames = 0;
                         }
                     } else {
                         rt_open_wait_frames += 1;
-                        if (rt_open_wait_frames >= 1250) { // 25s 握手超时重连
-                            log.warn("等待 Realtime 语音引擎就绪超时，触发重连", .{});
-                            return;
-                        }
+                        if (rt_open_wait_frames >= 1250) { log.warn("等待 Realtime 语音引擎就绪超时，触发重连", .{}); return; }
                     }
                 }
 
-                // 始终将当前 20ms 干净语音帧写入 4s PSRAM 环形预卷队列（握手期暂存首句语音，就绪期 6x 倍速平滑追帧且不溢出后端 16 槽通道）
                 realtime.pushRtFifo(rt_fifo, &rt_fifo_head, &rt_fifo_count, samples);
-
                 if (rt_audio_ready) {
                     if (!realtime.drainRtFifoPaced(ws, rt_fifo, &rt_fifo_head, &rt_fifo_count, opus_acc, pcm_24k, b64_buf, tx_buf, 2)) return;
                     if (ptt) {
@@ -492,5 +492,3 @@ pub fn runSession(
         }
     }
 }
-
-// ======================== 小智协议消息处理 ========================

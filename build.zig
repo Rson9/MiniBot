@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
         "--chip",
         "esp32s3",
         "-b",
-        "460800",
+        "921600",
         "--before",
         "default-reset",
         "--after",

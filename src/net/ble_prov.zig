@@ -109,12 +109,14 @@ pub fn formatStatusJson(provisioning: bool, out: []u8) []const u8 {
             },
         ) catch "{}";
     }
+    const reason = wifi.getLastDisconnectReason();
     return std.fmt.bufPrint(
         out,
-        "{{\"state\":\"{s}\",\"prov\":{s},\"ip\":\"\",\"host\":\"minibot.local\",\"ssid\":\"{s}\",\"mac\":\"{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\",\"web_pin\":\"{s}\",\"voice\":false}}",
+        "{{\"state\":\"{s}\",\"prov\":{s},\"reason\":{d},\"ip\":\"\",\"host\":\"minibot.local\",\"ssid\":\"{s}\",\"mac\":\"{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\",\"web_pin\":\"{s}\",\"voice\":false}}",
         .{
             st_str,
             if (provisioning) "true" else "false",
+            reason,
             clean_ssid,
             mac[0],
             mac[1],

@@ -113,6 +113,7 @@ pub const Engine = struct {
     tx_ctx: ?*anyopaque = null,
     tx_fn: ?TxSegmentFn = null,
     isn_fn: ?*const fn () u32 = null,
+    tx_seg_buf: [24 + max_mss]u8 = undefined,
 
     pub fn attachRxBuffers(self: *Engine, pool: []u8, per_conn_cap: usize) void {
         std.debug.assert(per_conn_cap > 0 and (per_conn_cap & (per_conn_cap - 1)) == 0);
@@ -465,7 +466,7 @@ pub const Engine = struct {
     ) void {
         const tx = self.tx_fn orelse return;
         const hdr_len: usize = if (with_mss) 24 else 20;
-        var seg: [24 + max_mss]u8 = undefined;
+        const seg = &self.tx_seg_buf;
         const total = hdr_len + payload.len;
         if (total > seg.len) return;
 

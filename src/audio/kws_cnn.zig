@@ -11,7 +11,7 @@ const kws = @import("kws.zig");
 
 pub const win_frames: usize = 50; // 50 * 20ms = 1.0s 滑动窗
 pub const mfcc_dim: usize = kws.mfcc_dim; // 12
-pub const stride_frames: usize = 5; // 每 5 帧 (100ms) 运行一次推理
+pub const stride_frames: usize = 3; // 每 3 帧 (60ms) 运行一次推理，提升快语速唤醒命中率
 
 pub const model_magic = [4]u8{ 'M', 'K', 'W', 'S' };
 pub const model_version: u16 = 1;
@@ -103,6 +103,8 @@ pub const CnnWakeDetector = struct {
     /// 512 点滑动 PCM 拼帧缓冲
     pcm_ring: [kws.fft_size]i16 = @splat(0),
     pcm_fill: usize = 0,
+    /// 推理复用暂存缓冲（随 CnnWakeDetector 位于 PSRAM，避免占用 zig_voice 任务栈 ~8.6 KB）
+    scratch: InferScratch = undefined,
 
     pub fn reset(self: *CnnWakeDetector) void {
         self.write_pos = 0;
@@ -166,7 +168,11 @@ pub const CnnWakeDetector = struct {
                     }
                     const prob = self.inferCurrentWindow(m);
                     if (prob > last_score) last_score = prob;
-                    if (prob >= m.threshold) {
+                    if (prob >= 0.93) {
+                        triggered = true;
+                        self.reset();
+                        break;
+                    } else if (prob >= m.threshold * 0.92) {
                         self.hit_streak +|= 1;
                         if (self.hit_streak >= 2) {
                             triggered = true;
@@ -183,8 +189,8 @@ pub const CnnWakeDetector = struct {
     }
 
     /// 对当前 50 帧滑动窗做 CMVN + L2 归一化并执行前向推理
-    pub fn inferCurrentWindow(self: *const CnnWakeDetector, m: *const KwsModelBlob) f32 {
-        var norm_in: [win_frames][mfcc_dim]f32 = undefined;
+    pub fn inferCurrentWindow(self: *CnnWakeDetector, m: *const KwsModelBlob) f32 {
+        const norm_in = &self.scratch.norm_in;
 
         // 1. 窗口级均值归一化 (CMVN)
         var mean: [mfcc_dim]f32 = @splat(0);
@@ -211,14 +217,27 @@ pub const CnnWakeDetector = struct {
             }
         }
 
-        return forward(m, &norm_in);
+        return forwardWithScratch(m, norm_in, &self.scratch);
     }
+};
+
+pub const InferScratch = struct {
+    norm_in: [win_frames][mfcc_dim]f32,
+    h1: [25][24]f32,
+    h2_dw: [13][24]f32,
+    h2: [13][32]f32,
+    h3_dw: [7][32]f32,
 };
 
 /// 纯 Zig 1D DS-CNN 前向推理: [50][12]f32 -> sigmoid 概率 [0, 1]
 pub fn forward(m: *const KwsModelBlob, x: *const [win_frames][mfcc_dim]f32) f32 {
+    var scratch: InferScratch = undefined;
+    return forwardWithScratch(m, x, &scratch);
+}
+
+fn forwardWithScratch(m: *const KwsModelBlob, x: *const [win_frames][mfcc_dim]f32, s: *InferScratch) f32 {
     // Layer 1: Conv1D (50x12 -> 25x24, k=5, s=2, p=2) + ReLU
-    var h1: [25][24]f32 = undefined;
+    const h1 = &s.h1;
     for (0..25) |t| {
         const t_center: isize = @intCast(t * 2);
         for (0..24) |oc| {
@@ -240,7 +259,7 @@ pub fn forward(m: *const KwsModelBlob, x: *const [win_frames][mfcc_dim]f32) f32 
     }
 
     // Layer 2a: Depthwise Conv1D (25x24 -> 13x24, k=5, s=2, p=2) + ReLU
-    var h2_dw: [13][24]f32 = undefined;
+    const h2_dw = &s.h2_dw;
     for (0..13) |t| {
         const t_center: isize = @intCast(t * 2);
         for (0..24) |c| {
@@ -259,7 +278,7 @@ pub fn forward(m: *const KwsModelBlob, x: *const [win_frames][mfcc_dim]f32) f32 
     }
 
     // Layer 2b: Pointwise Conv1D (13x24 -> 13x32, k=1) + ReLU
-    var h2: [13][32]f32 = undefined;
+    const h2 = &s.h2;
     for (0..13) |t| {
         for (0..32) |oc| {
             var acc: f32 = 0.0;
@@ -273,7 +292,7 @@ pub fn forward(m: *const KwsModelBlob, x: *const [win_frames][mfcc_dim]f32) f32 
     }
 
     // Layer 3a: Depthwise Conv1D (13x32 -> 7x32, k=3, s=2, p=1) + ReLU
-    var h3_dw: [7][32]f32 = undefined;
+    const h3_dw = &s.h3_dw;
     for (0..7) |t| {
         const t_center: isize = @intCast(t * 2);
         for (0..32) |c| {

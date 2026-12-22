@@ -1,5 +1,5 @@
-//! ESP32-S3 纯 Zig 裸机 I2S + GDMA 循环双通道驱动 (零 esp_driver_i2s / esp_driver_dma 依赖)
-//! 参考: ESP32-S3 Technical Reference Manual
+//! ESP32-S3 纯 Zig 裸机 I2S + GDMA 循环双通道驱动 (零 esp_driver_i2s / esp_hal_i2s 依赖)
+//! 参考: ESP32-S3 Technical Reference Manual & ESP-IDF v6.1.1 实机寄存器快照
 //!   - I2S0 @ 0x6000_F000 (RX 麦克风, 16kHz 32-bit Mono Left, Philips 标准) -> GDMA IN CH0 (peri_sel = 3)
 //!   - I2S1 @ 0x6002_D000 (TX 功放喇叭, 16kHz 16-bit Mono Both, Philips 标准) -> GDMA OUT CH0 (peri_sel = 4)
 //!   - GDMA @ 0x6003_F000 (循环链表描述符，零中断开销，TX 自动回写 owner=0 + 按需清零静音)
@@ -42,10 +42,9 @@ const sig_i2s1o_bck_out: u32 = 28;
 const sig_i2s1o_ws_out: u32 = 29;
 const sig_i2s1o_sd_out: u32 = 30;
 
-// GDMA 通道选择: 使用最高通道 CH4 (stride = 0xC0 -> offset = 0x300)，彻底避开 WPA2 AES/SHA 硬件加密从 CH0 起分配的共享通道
-const gdma_ch_off: usize = 4 * 0xC0;
-
-// GDMA 外设触发源编号 (gdma_reg.h)
+// 与 ESP-IDF 实机快照一致：GDMA CH0 IN -> I2S0 (peri=3), GDMA CH0 OUT -> I2S1 (peri=4)
+const gdma_rx_ch_off: usize = 0;
+const gdma_tx_ch_off: usize = 0;
 const gdma_peri_i2s0: u32 = 3;
 const gdma_peri_i2s1: u32 = 4;
 
@@ -98,111 +97,124 @@ inline fn volatileSetOwner(desc: *DmaDesc, owner: u1, len: u12, suc_eof: u1) voi
     raw.* = val;
 }
 
-/// 使能 GDMA 时钟 (不全局复位，避免干扰其他外设)
+var gdma_inited: bool = false;
+
 fn ensureGdmaClock() void {
+    if (gdma_inited) return;
+    gdma_inited = true;
     reg_perip_clk_en1.* |= bit_dma_clk;
+    reg_perip_rst_en1.* |= bit_dma_clk;
     reg_perip_rst_en1.* &= ~bit_dma_clk;
-    reg(gdma_base, 0x3C8).* |= (1 << 4); // GDMA_MISC_CONF.GDMA_CLK_EN
+    reg(gdma_base, 0x3C8).* = 0; // GDMA_MISC_CONF = 0 (与 ESP-IDF 实机快照一致)
 }
 
 /// ESP32-S3 16kHz 精确零误差时钟分频：
 /// PLL_160M / (39 + 1/16) = 4,096,000.000 Hz (MCLK = 256 * 16kHz)
-/// 严格遵循 ESP32-S3 硅片双重分频勘误序列 (i2s_ll.h)
-fn configureClkm16k(clkm_conf: *volatile u32, clkm_div: *volatile u32, extra_bits: u32) void {
-    // 1. 先切到小分频 (div_num=2, yn1=0, y=1, z=0, x=0)
-    clkm_conf.* = extra_bits | (2 << 27) | (1 << 26) | 2; // CLK_SEL=PLL160M, ACTIVE=1, DIV_NUM=2
+/// 输出 clkm=0x34000027, div=0x003C0001 (与 ESP-IDF 实机快照逐位一致)
+fn configureClkm16k(clkm_conf: *volatile u32, clkm_div: *volatile u32) void {
+    const hi: u32 = (1 << 29) | (2 << 27) | (1 << 26); // CLK_EN/MCLK_SEL | PLL_160M | CLK_ACTIVE
+    clkm_conf.* = hi | 2;
     clkm_div.* = (1 << 9); // y = 1
-
-    // 2. 再写入目标小数分频 (1/16 -> yn1=0, x=15, y=0, z=1)
-    clkm_div.* = (15 << 18) | (0 << 9) | 1;
-
-    // 3. 最后写入目标整数分频 N=39
-    clkm_conf.* = extra_bits | (2 << 27) | (1 << 26) | 39;
+    clkm_div.* = (15 << 18) | (0 << 9) | 1; // 0x003C0001
+    clkm_conf.* = hi | 39; // 0x34000027
 }
 
-// ======================== I2S0 RX (ICS-43434 麦克风) ========================
+// ======================== I2S0 RX (INMP441 / ICS-43434 麦克风) ========================
 
 pub const RxChannel = struct {
     cur_desc: usize = 0,
     sample_off: usize = 0,
+    needs_resync: bool = true,
 
     pub fn init(pin_bclk: u6, pin_ws: u6, pin_din: u6) RxChannel {
-        // 1. 打开 I2S0 与 GDMA 时钟并复位 I2S0
         reg_perip_clk_en0.* |= bit_i2s0_clk;
         reg_perip_rst_en0.* |= bit_i2s0_clk;
         reg_perip_rst_en0.* &= ~bit_i2s0_clk;
         ensureGdmaClock();
 
-        // 2. GPIO Matrix 路由
         _ = gpio.Pin.routeOutputSignal(pin_bclk, sig_i2s0i_bck_out);
         _ = gpio.Pin.routeOutputSignal(pin_ws, sig_i2s0i_ws_out);
         _ = gpio.Pin.routeInputSignal(pin_din, sig_i2s0i_sd_in, .none);
 
-        // 3. 配置 I2S0 RX 时钟 (MCLK = 4.096MHz, BCK = MCLK/4 = 1.024MHz, WS = 16kHz)
-        configureClkm16k(reg(i2s0_base, 0x30), reg(i2s0_base, 0x38), 0);
+        // I2S0 全局核心时钟门控位于 TX_CLKM_CONF.CLK_EN (0x34, bit 29)
+        reg(i2s0_base, 0x34).* |= (1 << 29);
+        configureClkm16k(reg(i2s0_base, 0x30), reg(i2s0_base, 0x38));
 
-        // 4. 配置 I2S0 RX 为 Philips 标准 32-bit Mono Left Master
-        // RX_TDM_EN(19) | RX_LEFT_ALIGN(15) | RX_PCM_BYPASS(12) | RX_MONO_FST_VLD(9) | RX_MONO(5)
-        reg(i2s0_base, 0x20).* = (1 << 19) | (1 << 15) | (1 << 12) | (1 << 9) | (1 << 5);
-
-        // RX_MSB_SHIFT(29) | TDM_CHAN_BITS=31(24) | HALF_SAMPLE_BITS=31(18) | BITS_MOD=31(13) | BCK_DIV=3(7) | WS_WIDTH=31(0)
+        // I2S0 RX: Philips 32-bit Mono Left Master (精确对齐实机快照: c=0x00089624, c1=0x3F7FE19F, tdm=0x00010001, eof=0x500)
+        reg(i2s0_base, 0x20).* = (1 << 19) | (1 << 15) | (1 << 12) | (1 << 10) | (1 << 9) | (1 << 5);
         reg(i2s0_base, 0x28).* = (1 << 29) | (31 << 24) | (31 << 18) | (31 << 13) | (3 << 7) | 31;
-
-        // TDM_TOT_CHAN_NUM = 1 (2 slots), 仅启用左声道 slot 0
         reg(i2s0_base, 0x50).* = (1 << 16) | 0x01;
-
-        // 每个描述符 1280 字节触发一次 EOF
         reg(i2s0_base, 0x64).* = rx_desc_bytes;
 
-        // 复位 RX 与 RX AFIFO 并同步寄存器到时钟域
-        reg(i2s0_base, 0x20).* |= (1 << 0) | (1 << 1);
-        reg(i2s0_base, 0x20).* &= ~@as(u32, (1 << 0) | (1 << 1));
-        reg(i2s0_base, 0x20).* |= (1 << 8); // RX_UPDATE
-        while ((reg(i2s0_base, 0x20).* & (1 << 8)) != 0) {}
-
-        // 5. 构建循环 DMA 描述符链
         for (0..dma_desc_num) |i| {
             @memset(&rx_bufs[i], 0);
             rx_descs[i] = .{
-                .dw0 = .{
-                    .size = rx_desc_bytes,
-                    .length = 0,
-                    .suc_eof = 0,
-                    .owner = 1,
-                },
+                .dw0 = .{ .size = rx_desc_bytes, .length = 0, .suc_eof = 0, .owner = 1 },
                 .buf = @intFromPtr(&rx_bufs[i]),
                 .next = @intFromPtr(&rx_descs[(i + 1) % dma_desc_num]),
             };
         }
 
-        // 6. 配置并启动 GDMA IN CH4 (peri_sel = 3 -> I2S0)
-        const in_conf0 = reg(gdma_base, gdma_ch_off + 0x00);
-        in_conf0.* = 1; // IN_RST
-        in_conf0.* = (1 << 3) | (1 << 2); // IN_DATA_BURST_EN | INDSCR_BURST_EN
-        reg(gdma_base, gdma_ch_off + 0x04).* = 0; // IN_CHECK_OWNER = 0 (永不卡死)
-        reg(gdma_base, gdma_ch_off + 0x10).* = 0; // 关闭中断 (轮询 owner 位零开销)
-        reg(gdma_base, gdma_ch_off + 0x14).* = 0xFFFF_FFFF; // 清空挂起状态
-        reg(gdma_base, gdma_ch_off + 0x48).* = gdma_peri_i2s0; // GDMA_IN_PERI_SEL_CH4
+        const in_conf0 = reg(gdma_base, gdma_rx_ch_off + 0x00);
+        reg(gdma_base, gdma_rx_ch_off + 0x48).* = gdma_peri_i2s0; // GDMA_IN_PERI_SEL
+        reg(gdma_base, gdma_rx_ch_off + 0x04).* = 12; // IN_CHECK_OWNER=0, INFIFO_FULL_THRS=12
+        reg(gdma_base, gdma_rx_ch_off + 0x10).* = 0;
+        reg(gdma_base, gdma_rx_ch_off + 0x14).* = 0xFFFF_FFFF;
+
+        reg(i2s0_base, 0x20).* |= (1 << 0); // RX_RESET
+        reg(i2s0_base, 0x20).* &= ~@as(u32, 1 << 0);
+
+        in_conf0.* = 1; // IN_RST = 1
+        in_conf0.* = 0; // IN_RST = 0, in_conf0 = 0x00000000 (与 ESP-IDF 一致，不启用未配置块长的 burst)
+
+        reg(i2s0_base, 0x20).* |= (1 << 1); // RX_FIFO_RESET
+        reg(i2s0_base, 0x20).* &= ~@as(u32, 1 << 1);
 
         const addr20: u32 = @truncate(@intFromPtr(&rx_descs[0]) & 0xFFFFF);
-        reg(gdma_base, gdma_ch_off + 0x20).* = (1 << 22) | (1 << 20) | addr20; // INLINK_START | INLINK_AUTO_RET | ADDR
+        reg(gdma_base, gdma_rx_ch_off + 0x20).* = (1 << 20) | addr20;
+        reg(gdma_base, gdma_rx_ch_off + 0x20).* = (1 << 22) | (1 << 20) | addr20; // INLINK_START
 
-        // 7. 启动 I2S0 RX
-        reg(i2s0_base, 0x20).* |= (1 << 8);
+        reg(i2s0_base, 0x20).* |= (1 << 8); // RX_UPDATE
         while ((reg(i2s0_base, 0x20).* & (1 << 8)) != 0) {}
         reg(i2s0_base, 0x20).* |= (1 << 2); // RX_START
 
         return .{};
     }
 
-    /// 读取 32-bit 原始麦克风样本；timeout_ms == 0 时严格非阻塞返回 0
+    /// 检测并恢复 RX 环套圈（8 个描述符全为 owner=0），全部归还后自动锁定到 DMA 下一个写完的槽位，绝不读到撕裂半帧
+    fn checkOverrunOrResync(self: *RxChannel) bool {
+        var all_done = true;
+        for (0..dma_desc_num) |i| {
+            if (volatileLoadOwner(&rx_descs[i]) != 0) {
+                all_done = false;
+                break;
+            }
+        }
+        if (all_done) {
+            for (0..dma_desc_num) |i| volatileSetOwner(&rx_descs[i], 1, 0, 0);
+            self.sample_off = 0;
+            self.needs_resync = true;
+            return true;
+        }
+        if (self.needs_resync) {
+            for (0..dma_desc_num) |i| {
+                if (volatileLoadOwner(&rx_descs[i]) == 0) {
+                    self.cur_desc = i;
+                    self.needs_resync = false;
+                    return false;
+                }
+            }
+            return true;
+        }
+        return volatileLoadOwner(&rx_descs[self.cur_desc]) != 0;
+    }
+
     pub fn read(self: *RxChannel, out: []i32, timeout_ms: u32) usize {
         var copied: usize = 0;
         var waited_ms: u32 = 0;
 
         while (copied < out.len) {
-            const desc = &rx_descs[self.cur_desc];
-            if (volatileLoadOwner(desc) != 0) {
+            if (self.sample_off == 0 and self.checkOverrunOrResync()) {
                 if (waited_ms >= timeout_ms) break;
                 if (builtin.os.tag == .freestanding) {
                     const step: u32 = @min(@as(u32, 2), timeout_ms - waited_ms);
@@ -211,6 +223,7 @@ pub const RxChannel = struct {
                 } else break;
                 continue;
             }
+            const desc = &rx_descs[self.cur_desc];
 
             const avail = frame_samples - self.sample_off;
             const take = @min(avail, out.len - copied);
@@ -220,7 +233,6 @@ pub const RxChannel = struct {
 
             if (self.sample_off >= frame_samples) {
                 self.sample_off = 0;
-                // 归还描述符给 DMA
                 volatileSetOwner(desc, 1, 0, 0);
                 self.cur_desc = (self.cur_desc + 1) % dma_desc_num;
             }
@@ -236,73 +248,58 @@ pub const TxChannel = struct {
     sample_off: usize = 0,
 
     pub fn init(pin_bclk: u6, pin_ws: u6, pin_dout: u6) TxChannel {
-        // 1. 打开 I2S1 与 GDMA 时钟并复位 I2S1
         reg_perip_clk_en0.* |= bit_i2s1_clk;
         reg_perip_rst_en0.* |= bit_i2s1_clk;
         reg_perip_rst_en0.* &= ~bit_i2s1_clk;
         ensureGdmaClock();
 
-        // 2. GPIO Matrix 路由
         _ = gpio.Pin.routeOutputSignal(pin_bclk, sig_i2s1o_bck_out);
         _ = gpio.Pin.routeOutputSignal(pin_ws, sig_i2s1o_ws_out);
         _ = gpio.Pin.routeOutputSignal(pin_dout, sig_i2s1o_sd_out);
 
-        // 3. 配置 I2S1 TX 时钟 (MCLK = 4.096MHz, BCK = MCLK/8 = 512kHz, WS = 16kHz)
-        configureClkm16k(reg(i2s1_base, 0x34), reg(i2s1_base, 0x3C), 1 << 29); // TX_CLKM_CONF.CLK_EN = 1
+        configureClkm16k(reg(i2s1_base, 0x34), reg(i2s1_base, 0x3C));
 
-        // 4. 配置 I2S1 TX 为 Philips 标准 16-bit Mono Both Master
-        // TX_TDM_EN(19) | TX_LEFT_ALIGN(15) | TX_STOP_EN(13) | TX_PCM_BYPASS(12) | TX_MONO_FST_VLD(9) | TX_CHAN_EQUAL(6) | TX_MONO(5)
+        // I2S1 TX: Philips 16-bit Mono Both Master (精确对齐实机快照: c=0x0008B264, c1=0x6F3DE38F, tdm=0x00010001)
         reg(i2s1_base, 0x24).* = (1 << 19) | (1 << 15) | (1 << 13) | (1 << 12) | (1 << 9) | (1 << 6) | (1 << 5);
-
-        // TX_BCK_NO_DLY(30) | TX_MSB_SHIFT(29) | TDM_CHAN_BITS=15(24) | HALF_SAMPLE_BITS=15(18) | BITS_MOD=15(13) | BCK_DIV=7(7) | WS_WIDTH=15(0)
         reg(i2s1_base, 0x2C).* = (1 << 30) | (1 << 29) | (15 << 24) | (15 << 18) | (15 << 13) | (7 << 7) | 15;
+        reg(i2s1_base, 0x54).* = (1 << 16) | 0x01;
 
-        // TDM_TOT_CHAN_NUM = 1 (2 slots), 左右声道同时输出单声道
-        reg(i2s1_base, 0x54).* = (1 << 16) | 0x03;
-
-        // 复位 TX 与 TX AFIFO 并同步寄存器
-        reg(i2s1_base, 0x24).* |= (1 << 0) | (1 << 1);
-        reg(i2s1_base, 0x24).* &= ~@as(u32, (1 << 0) | (1 << 1));
-        reg(i2s1_base, 0x24).* |= (1 << 8); // TX_UPDATE
-        while ((reg(i2s1_base, 0x24).* & (1 << 8)) != 0) {}
-
-        // 5. 构建循环 DMA 描述符链（全静音初始化）
         for (0..dma_desc_num) |i| {
             @memset(&tx_bufs[i], 0);
             tx_descs[i] = .{
-                .dw0 = .{
-                    .size = tx_desc_bytes,
-                    .length = tx_desc_bytes,
-                    .suc_eof = 1,
-                    .owner = 1,
-                },
+                .dw0 = .{ .size = tx_desc_bytes, .length = tx_desc_bytes, .suc_eof = 1, .owner = 1 },
                 .buf = @intFromPtr(&tx_bufs[i]),
                 .next = @intFromPtr(&tx_descs[(i + 1) % dma_desc_num]),
             };
         }
 
-        // 6. 配置并启动 GDMA OUT CH4 (peri_sel = 4 -> I2S1)
-        // OUT_DATA_BURST_EN(5) | OUTDSCR_BURST_EN(4) | OUT_EOF_MODE(3) | OUT_AUTO_WRBACK(2)
-        const out_conf0 = reg(gdma_base, gdma_ch_off + 0x60);
-        out_conf0.* = 1; // OUT_RST
-        out_conf0.* = (1 << 5) | (1 << 4) | (1 << 3) | (1 << 2);
-        reg(gdma_base, gdma_ch_off + 0x64).* = 0; // OUT_CHECK_OWNER = 0 (欠载时不卡死，配合自动清零输出纯净静音)
-        reg(gdma_base, gdma_ch_off + 0x70).* = 0; // 关闭中断
-        reg(gdma_base, gdma_ch_off + 0x74).* = 0xFFFF_FFFF;
-        reg(gdma_base, gdma_ch_off + 0xA8).* = gdma_peri_i2s1; // GDMA_OUT_PERI_SEL_CH4
+        const out_conf0 = reg(gdma_base, gdma_tx_ch_off + 0x60);
+        reg(gdma_base, gdma_tx_ch_off + 0xA8).* = gdma_peri_i2s1; // GDMA_OUT_PERI_SEL
+        reg(gdma_base, gdma_tx_ch_off + 0x64).* = 0; // OUT_CHECK_OWNER = 0
+        reg(gdma_base, gdma_tx_ch_off + 0x70).* = 0;
+        reg(gdma_base, gdma_tx_ch_off + 0x74).* = 0xFFFF_FFFF;
+
+        reg(i2s1_base, 0x24).* |= (1 << 0); // TX_RESET
+        reg(i2s1_base, 0x24).* &= ~@as(u32, 1 << 0);
+
+        const out_cfg: u32 = (1 << 3) | (1 << 2); // OUT_EOF_MODE | OUT_AUTO_WRBACK (无 burst，与 ESP-IDF 一致)
+        out_conf0.* = out_cfg | 1; // OUT_RST = 1
+        out_conf0.* = out_cfg; // OUT_RST = 0
+
+        reg(i2s1_base, 0x24).* |= (1 << 1); // TX_FIFO_RESET
+        reg(i2s1_base, 0x24).* &= ~@as(u32, 1 << 1);
 
         const addr20: u32 = @truncate(@intFromPtr(&tx_descs[0]) & 0xFFFFF);
-        reg(gdma_base, gdma_ch_off + 0x80).* = (1 << 21) | addr20; // OUTLINK_START | ADDR
+        reg(gdma_base, gdma_tx_ch_off + 0x80).* = addr20;
+        reg(gdma_base, gdma_tx_ch_off + 0x80).* = (1 << 21) | addr20; // OUTLINK_START
 
-        // 7. 启动 I2S1 TX
-        reg(i2s1_base, 0x24).* |= (1 << 8);
+        reg(i2s1_base, 0x24).* |= (1 << 8); // TX_UPDATE
         while ((reg(i2s1_base, 0x24).* & (1 << 8)) != 0) {}
         reg(i2s1_base, 0x24).* |= (1 << 2); // TX_START
 
         return .{};
     }
 
-    /// 推进写游标并将已被 DMA 播完（owner==0）的描述符清零归还，防止空隙期间重复播放尾音
     pub fn clearCompleted(self: *TxChannel) void {
         if (self.sample_off > 0) {
             @memset(tx_bufs[self.write_desc][self.sample_off..], 0);
@@ -318,15 +315,11 @@ pub const TxChannel = struct {
         }
     }
 
-    /// 立即将整个 TX DMA 环清零（打断闭嘴时使用）
     pub fn clearAll(self: *TxChannel) void {
-        for (0..dma_desc_num) |i| {
-            @memset(&tx_bufs[i], 0);
-        }
+        for (0..dma_desc_num) |i| @memset(&tx_bufs[i], 0);
         self.sample_off = 0;
     }
 
-    /// 写入 16-bit Mono PCM 样本到循环 TX DMA 队列（自动流控等待空闲描述符）
     pub fn write(self: *TxChannel, samples: []const i16, timeout_ms: u32) void {
         var pos: usize = 0;
         var waited_ms: u32 = 0;
@@ -360,24 +353,15 @@ pub const TxChannel = struct {
     }
 };
 
-// ======================== 本机单元测试 ========================
-
 test "DmaDesc matches ESP32-S3 12-byte hardware layout" {
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(DmaDesc));
     var d = DmaDesc{
-        .dw0 = .{
-            .size = 640,
-            .length = 640,
-            .suc_eof = 1,
-            .owner = 1,
-        },
+        .dw0 = .{ .size = 640, .length = 640, .suc_eof = 1, .owner = 1 },
         .buf = 0x3FC9_0000,
         .next = 0x3FC9_1000,
     };
     const raw: u32 = @bitCast(d.dw0);
-    // bits 0..11 = 640, bits 12..23 = 640, bit 30 = 1, bit 31 = 1
-    const expected: u32 = 640 | (640 << 12) | (1 << 30) | (1 << 31);
-    try std.testing.expectEqual(expected, raw);
+    try std.testing.expectEqual(@as(u32, 640 | (640 << 12) | (1 << 30) | (1 << 31)), raw);
     try std.testing.expectEqual(@as(u1, 1), volatileLoadOwner(&d));
     volatileSetOwner(&d, 0, 640, 1);
     try std.testing.expectEqual(@as(u1, 0), volatileLoadOwner(&d));
