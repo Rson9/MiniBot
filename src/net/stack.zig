@@ -11,6 +11,7 @@ const proto = @import("proto.zig");
 const l2 = @import("l2.zig");
 const dhcp_dns = @import("dhcp_dns.zig");
 const tcp = @import("tcp.zig");
+const tcp_ooo = @import("tcp_ooo.zig");
 const mdns = @import("mdns.zig");
 
 const is_esp = builtin.os.tag == .freestanding;
@@ -18,14 +19,8 @@ const log = std.log.scoped(.net);
 const nowMs = os.nowMs;
 const randU32 = hal_rng.nextU32;
 var g_lock: os.SpinLock = .{};
-inline fn lock() void {
-    g_lock.lock();
-}
-inline fn unlock() void {
-    g_lock.unlock();
-}
-
-// ======================== 协议栈全局状态 ========================
+inline fn lock() void { g_lock.lock(); }
+inline fn unlock() void { g_lock.unlock(); }
 
 const DhcpState = enum(u8) { idle, selecting, requesting, bound };
 
@@ -45,9 +40,16 @@ var g_dns_done: bool = false;
 var g_dns_txid: u16 = 0;
 var g_dns_result: [4]u8 = proto.zero_ip;
 
-// TCP 引擎（6 槽 × 32KB RX 缓冲，位于 PSRAM）
+// TCP 引擎（6 槽 × 32KB RX 缓冲 + 6 槽 × 5.6KB 乱序重组缓冲，均位于 PSRAM）
 const tcp_rx_per_conn: usize = 32768;
 var g_tcp: tcp.Engine = .{};
+
+// 事件唤醒槽（彻底消除 CONFIG_FREERTOS_HZ=100 下的 10ms 轮询抖动）
+var g_net_waiter: os.Waiter = .{};
+var g_dns_waiter: os.Waiter = .{};
+var g_arp_waiter: os.Waiter = .{};
+var g_accept_waiter: os.Waiter = .{};
+var g_conn_waiters: [tcp.max_conns]os.Waiter = @splat(.{});
 
 fn nextIpId() u16 {
     g_ip_id +%= 1;
@@ -59,25 +61,17 @@ fn nextHopIp(dst_ip: [4]u8) [4]u8 {
     return g_lease.gateway;
 }
 
-fn sendArpRequest(target_ip: [4]u8) void {
-    var frame: [64]u8 = undefined;
-    const n = proto.buildArpFrame(&frame, 1, g_mac, g_lease.ip, proto.zero_mac, target_ip);
-    l2.sendRawFrame(frame[0..n]);
-}
-
 /// 供 tcp.Engine 回调：封装 IPv4 + Ethernet 并发送 TCP 段（若目标 MAC 未解析则先发 ARP）
 fn tcpTxCallback(_: ?*anyopaque, dst_ip: [4]u8, seg: []const u8) void {
     if (!g_link_up or g_dhcp_state != .bound) return;
     const hop = nextHopIp(dst_ip);
     const dst_mac = l2.arpLookup(hop) orelse {
-        sendArpRequest(hop);
+        l2.sendArpRequest(g_mac, g_lease.ip, hop);
         return;
     };
-
     var frame: [proto.max_frame_len]u8 = undefined;
     const total = proto.eth_hdr_len + proto.ipv4_hdr_len + seg.len;
     if (total > frame.len) return;
-
     proto.writeEthHeader(&frame, dst_mac, g_mac, proto.eth_type_ipv4);
     proto.writeIpv4Header(frame[proto.eth_hdr_len..], nextIpId(), 64, proto.ip_proto_tcp, g_lease.ip, dst_ip, seg.len);
     @memcpy(frame[proto.eth_hdr_len + proto.ipv4_hdr_len .. total], seg);
@@ -92,11 +86,10 @@ fn sendUdp(dst_ip: [4]u8, src_port: u16, dst_port: u16, payload: []const u8, ttl
     else blk: {
         const hop = nextHopIp(dst_ip);
         break :blk l2.arpLookup(hop) orelse {
-            sendArpRequest(hop);
+            l2.sendArpRequest(g_mac, g_lease.ip, hop);
             return;
         };
     };
-
     const src_ip = if (g_dhcp_state == .bound) g_lease.ip else proto.zero_ip;
     var frame: [proto.max_frame_len]u8 = undefined;
     if (proto.buildUdpFrame(&frame, dst_mac, g_mac, nextIpId(), ttl, src_ip, dst_ip, src_port, dst_port, payload)) |n| {
@@ -104,20 +97,16 @@ fn sendUdp(dst_ip: [4]u8, src_port: u16, dst_port: u16, payload: []const u8, ttl
     }
 }
 
-// ======================== 公共生命周期 API ========================
-
 pub fn init(mac: [6]u8, got_ip_cb: *const fn (ip: [4]u8) void) !void {
     if (g_started) return;
     g_mac = mac;
     g_got_ip_cb = got_ip_cb;
-
     if (is_esp) {
         const alloc = idf.PsramAllocator.allocator();
         try l2.init(alloc);
-        const tcp_pool = try alloc.alloc(u8, tcp.max_conns * tcp_rx_per_conn);
-        g_tcp.attachRxBuffers(tcp_pool, tcp_rx_per_conn);
+        g_tcp.attachRxBuffers(try alloc.alloc(u8, tcp.max_conns * tcp_rx_per_conn), tcp_rx_per_conn);
+        g_tcp.attachOooBuffers(try alloc.alloc(u8, tcp.max_conns * tcp_ooo.bytes_per_conn));
         g_tcp.tx_fn = tcpTxCallback;
-
         try os.spawnPinned(netTask, "zig_net", 8192, 4, .core0);
     }
     g_started = true;
@@ -136,17 +125,22 @@ pub fn onLinkUp() void {
     g_dhcp_state = .selecting;
     g_dhcp_xid = randU32();
     g_dhcp_last_ms = 0; // 触发 netTask 立即发送首包 DHCPDISCOVER
+    g_net_waiter.wake();
 }
 
 /// Wi-Fi 断开时调用
 pub fn onLinkDown() void {
     lock();
-    defer unlock();
     g_link_up = false;
     g_dhcp_state = .idle;
     g_lease = .{};
     g_tcp.local_ip = proto.zero_ip;
     for (0..tcp.max_conns) |i| g_tcp.close(i, nowMs());
+    unlock();
+    for (&g_conn_waiters) |*w| w.wake();
+    g_accept_waiter.wake();
+    g_dns_waiter.wake();
+    g_arp_waiter.wake();
 }
 
 pub fn isBound() bool {
@@ -183,25 +177,39 @@ pub fn resolve(host: []const u8, timeout_ms: u32) ![4]u8 {
     sendUdp(g_lease.dns, 53000 +% (txid & 0x0FFF), dhcp_dns.dns_port, qbuf[0..qlen], 64);
     unlock();
 
-    var waited: u32 = 0;
-    while (waited < timeout_ms) {
+    g_dns_waiter.bind();
+    defer g_dns_waiter.clear();
+
+    const start_ms = nowMs();
+    var last_tx_ms = start_ms;
+    while (true) {
         if (@atomicLoad(bool, &g_dns_done, .acquire)) {
             g_dns_pending = false;
             return g_dns_result;
         }
-        if (waited > 0 and (waited % 600) == 0) {
+        const now = nowMs();
+        const elapsed = now -% start_ms;
+        if (elapsed >= timeout_ms or !is_esp) break;
+        if ((now -% last_tx_ms) >= 600) {
+            last_tx_ms = now;
             lock();
             sendUdp(g_lease.dns, 53000 +% (txid & 0x0FFF), dhcp_dns.dns_port, qbuf[0..qlen], 64);
             unlock();
         }
-        if (is_esp) os.sleepMs(10);
-        waited += 10;
+        _ = os.waitNotify(@min(@as(u32, 600), timeout_ms - elapsed));
     }
     g_dns_pending = false;
     return error.DnsTimeout;
 }
 
 // ======================== TCP 客户端 / 服务端 API ========================
+
+fn waitRem(start_ms: u32, timeout_ms: u32) bool {
+    const elapsed = nowMs() -% start_ms;
+    if (elapsed >= timeout_ms or !is_esp) return false;
+    _ = os.waitNotify(timeout_ms - elapsed);
+    return true;
+}
 
 pub fn tcpListen(port: u16) void {
     lock();
@@ -210,29 +218,33 @@ pub fn tcpListen(port: u16) void {
 }
 
 pub fn tcpAccept(port: u16, timeout_ms: u32) ?usize {
-    var waited: u32 = 0;
+    g_accept_waiter.bind();
+    defer g_accept_waiter.clear();
+    const start_ms = nowMs();
     while (true) {
         lock();
         const maybe = g_tcp.accept(port);
         unlock();
         if (maybe) |h| return h;
-        if (waited >= timeout_ms) return null;
-        if (is_esp) os.sleepMs(10);
-        waited += 10;
+        if (!waitRem(start_ms, timeout_ms)) return null;
     }
 }
 
 pub fn tcpConnect(dst_ip: [4]u8, dst_port: u16, timeout_ms: u32) !usize {
     if (!isBound()) return error.NotConnected;
-
-    // 预解析下一跳 MAC（避免首包 SYN 因 ARP 未就绪丢失等待 400ms）
     const hop = nextHopIp(dst_ip);
     if (l2.arpLookup(hop) == null) {
-        var arp_wait: u32 = 0;
-        while (arp_wait < 1200) : (arp_wait += 20) {
-            if ((arp_wait % 200) == 0) sendArpRequest(hop);
-            if (l2.arpLookup(hop) != null) break;
-            if (is_esp) os.sleepMs(20);
+        g_arp_waiter.bind();
+        defer g_arp_waiter.clear();
+        const arp_start = nowMs();
+        var last_arp: u32 = arp_start -% 200;
+        while ((nowMs() -% arp_start) < 1200 and l2.arpLookup(hop) == null) {
+            if ((nowMs() -% last_arp) >= 200) {
+                last_arp = nowMs();
+                l2.sendArpRequest(g_mac, g_lease.ip, hop);
+            }
+            if (!is_esp) break;
+            _ = os.waitNotify(200);
         }
     }
 
@@ -243,35 +255,40 @@ pub fn tcpConnect(dst_ip: [4]u8, dst_port: u16, timeout_ms: u32) !usize {
     };
     unlock();
 
-    var waited: u32 = 0;
-    while (waited < timeout_ms) : (waited += 10) {
+    g_conn_waiters[h].bind();
+    defer g_conn_waiters[h].clear();
+    const start_ms = nowMs();
+    while (true) {
         lock();
         const st = g_tcp.conns[h].state;
         unlock();
         if (st == .established) return h;
         if (st == .closed) return error.ConnectFailed;
-        if (is_esp) os.sleepMs(10);
+        if (!waitRem(start_ms, timeout_ms)) break;
     }
     tcpClose(h);
     return error.ConnectTimeout;
 }
 
 pub fn tcpPollRead(h: usize, wait_ms: u32) !bool {
-    var waited: u32 = 0;
+    if (h >= tcp.max_conns) return error.InvalidHandle;
+    g_conn_waiters[h].bind();
+    defer g_conn_waiters[h].clear();
+    const start_ms = nowMs();
     while (true) {
         lock();
         const ready = g_tcp.isReadable(h);
         unlock();
         if (ready) return true;
-        if (waited >= wait_ms) return false;
-        const step: u32 = @min(@as(u32, 2), wait_ms - waited);
-        if (is_esp) os.sleepMs(step);
-        waited += step;
+        if (!waitRem(start_ms, wait_ms)) return false;
     }
 }
 
 pub fn tcpRecv(h: usize, dst: []u8, timeout_ms: u32) !usize {
-    var waited: u32 = 0;
+    if (h >= tcp.max_conns) return error.InvalidHandle;
+    g_conn_waiters[h].bind();
+    defer g_conn_waiters[h].clear();
+    const start_ms = nowMs();
     while (true) {
         lock();
         const got = g_tcp.recv(h, dst) catch |err| {
@@ -280,19 +297,18 @@ pub fn tcpRecv(h: usize, dst: []u8, timeout_ms: u32) !usize {
         };
         const eof = g_tcp.conns[h].peer_closed or g_tcp.isClosed(h);
         unlock();
-
         if (got > 0) return got;
         if (eof) return 0;
-        if (waited >= timeout_ms) return error.Timeout;
-        const step: u32 = @min(@as(u32, 2), timeout_ms - waited);
-        if (is_esp) os.sleepMs(step);
-        waited += step;
+        if (!waitRem(start_ms, timeout_ms)) return error.Timeout;
     }
 }
 
 pub fn tcpSendAll(h: usize, data: []const u8, timeout_ms: u32) !void {
+    if (h >= tcp.max_conns) return error.InvalidHandle;
+    g_conn_waiters[h].bind();
+    defer g_conn_waiters[h].clear();
     var sent: usize = 0;
-    var waited: u32 = 0;
+    var wait_start = nowMs();
     while (sent < data.len) {
         lock();
         const n = g_tcp.send(h, data[sent..], nowMs()) catch |err| {
@@ -302,11 +318,9 @@ pub fn tcpSendAll(h: usize, data: []const u8, timeout_ms: u32) !void {
         unlock();
         if (n > 0) {
             sent += n;
-            waited = 0;
-        } else {
-            if (waited >= timeout_ms) return error.Timeout;
-            if (is_esp) os.sleepMs(5);
-            waited += 5;
+            wait_start = nowMs();
+        } else if (!waitRem(wait_start, timeout_ms)) {
+            return error.Timeout;
         }
     }
 }
@@ -320,6 +334,9 @@ pub fn tcpClose(h: usize) void {
 // ======================== 协议栈主循环与收包分发 ========================
 
 fn netTask(_: ?*anyopaque) callconv(.c) void {
+    g_net_waiter.bind();
+    l2.setRxNotifyTask(os.currentTask());
+
     var last_tick_ms: u32 = 0;
 
     while (true) {
@@ -341,31 +358,28 @@ fn netTask(_: ?*anyopaque) callconv(.c) void {
             unlock();
         }
 
+        // 事件驱动等待：Wi-Fi 收包即刻唤醒 (<0.1ms)，无包时每 20ms 驱动一次 DHCP/TCP 定时器
         if (processed == 0 and is_esp) {
-            os.sleepMs(2);
+            _ = os.waitNotify(20);
         }
     }
 }
 
 fn tickDhcp(now: u32) void {
-    if (!g_link_up) return;
-    if (g_dhcp_state == .selecting) {
-        if (g_dhcp_last_ms == 0 or (now -% g_dhcp_last_ms) >= 1500) {
-            g_dhcp_last_ms = now;
-            var pkt: [320]u8 = undefined;
-            if (dhcp_dns.buildDhcpPacket(&pkt, g_mac, g_dhcp_xid, .discover, null, null)) |n| {
-                sendUdp(proto.broadcast_ip, dhcp_dns.dhcp_client_port, dhcp_dns.dhcp_server_port, pkt[0..n], 64);
-            }
-        }
-    } else if (g_dhcp_state == .requesting) {
-        if ((now -% g_dhcp_last_ms) >= 1500) {
-            g_dhcp_last_ms = now;
-            var pkt: [320]u8 = undefined;
-            if (dhcp_dns.buildDhcpPacket(&pkt, g_mac, g_dhcp_xid, .request, g_lease.ip, g_lease.server_id)) |n| {
-                sendUdp(proto.broadcast_ip, dhcp_dns.dhcp_client_port, dhcp_dns.dhcp_server_port, pkt[0..n], 64);
-            }
-        }
-    }
+    if (!g_link_up or (g_dhcp_state != .selecting and g_dhcp_state != .requesting)) return;
+    if (g_dhcp_last_ms != 0 and (now -% g_dhcp_last_ms) < 1500) return;
+    g_dhcp_last_ms = now;
+    var pkt: [320]u8 = undefined;
+    const is_req = g_dhcp_state == .requesting;
+    const n = dhcp_dns.buildDhcpPacket(
+        &pkt,
+        g_mac,
+        g_dhcp_xid,
+        if (is_req) .request else .discover,
+        if (is_req) g_lease.ip else null,
+        if (is_req) g_lease.server_id else null,
+    ) orelse return;
+    sendUdp(proto.broadcast_ip, dhcp_dns.dhcp_client_port, dhcp_dns.dhcp_server_port, pkt[0..n], 64);
 }
 
 fn handleRxFrame(frame: []const u8, now: u32) void {
@@ -375,25 +389,10 @@ fn handleRxFrame(frame: []const u8, now: u32) void {
     const payload = frame[proto.eth_hdr_len..];
 
     if (eth_type == proto.eth_type_arp) {
-        handleArp(payload);
+        l2.handleArp(payload, g_mac, g_lease.ip, g_dhcp_state == .bound);
+        g_arp_waiter.wake();
     } else if (eth_type == proto.eth_type_ipv4) {
         handleIpv4(src_mac, payload, now);
-    }
-}
-
-fn handleArp(pkt: []const u8) void {
-    if (pkt.len < proto.arp_pkt_len) return;
-    const op = proto.readU16(pkt[6..8]);
-    const sender_mac = pkt[8..14][0..6].*;
-    const sender_ip = pkt[14..18][0..4].*;
-    const target_ip = pkt[24..28][0..4].*;
-
-    l2.arpPut(sender_ip, sender_mac);
-
-    if (op == 1 and g_dhcp_state == .bound and std.mem.eql(u8, &target_ip, &g_lease.ip)) {
-        var reply: [64]u8 = undefined;
-        const n = proto.buildArpFrame(&reply, 2, g_mac, g_lease.ip, sender_mac, sender_ip);
-        l2.sendRawFrame(reply[0..n]);
     }
 }
 
@@ -426,7 +425,12 @@ fn handleIpv4(src_mac: [6]u8, pkt: []const u8, now: u32) void {
         proto.ip_proto_udp => handleUdp(src_ip, dst_ip, body, now),
         proto.ip_proto_tcp => {
             if (g_dhcp_state == .bound and std.mem.eql(u8, &dst_ip, &g_lease.ip)) {
-                g_tcp.onSegment(src_ip, body, now);
+                if (g_tcp.onSegment(src_ip, body, now)) |idx| {
+                    g_conn_waiters[idx].wake();
+                    if (!g_tcp.conns[idx].accepted and g_tcp.conns[idx].state == .established) {
+                        g_accept_waiter.wake();
+                    }
+                }
             }
         },
         else => {},
@@ -462,11 +466,8 @@ fn handleUdp(src_ip: [4]u8, dst_ip: [4]u8, pkt: []const u8, now: u32) void {
                     g_lease.gateway[0], g_lease.gateway[1], g_lease.gateway[2], g_lease.gateway[3],
                     g_lease.dns[0],     g_lease.dns[1],     g_lease.dns[2],     g_lease.dns[3],
                 });
-                // 发送 Gratuitous ARP + 主动解析网关 MAC + mDNS 免费通告
-                var garp: [64]u8 = undefined;
-                const gn = proto.buildArpFrame(&garp, 1, g_mac, g_lease.ip, proto.zero_mac, g_lease.ip);
-                l2.sendRawFrame(garp[0..gn]);
-                sendArpRequest(g_lease.gateway);
+                l2.sendArpRequest(g_mac, g_lease.ip, g_lease.ip); // Gratuitous ARP
+                l2.sendArpRequest(g_mac, g_lease.ip, g_lease.gateway);
                 sendMdnsAnnounce();
                 if (g_got_ip_cb) |cb| cb(g_lease.ip);
             }
@@ -474,25 +475,22 @@ fn handleUdp(src_ip: [4]u8, dst_ip: [4]u8, pkt: []const u8, now: u32) void {
         return;
     }
 
-    // 2. DNS 响应 (src_port 53)
     if (src_port == dhcp_dns.dns_port and g_dns_pending and !g_dns_done) {
         if (dhcp_dns.parseDnsResponse(payload, g_dns_txid)) |ip| {
             g_dns_result = ip;
             @atomicStore(bool, &g_dns_done, true, .release);
+            g_dns_waiter.wake();
         }
         return;
     }
 
-    // 3. mDNS minibot.local 查询响应 (port 5353)
-    if (dst_port == mdns.mdns_port and g_dhcp_state == .bound) {
-        if (std.mem.eql(u8, &dst_ip, &proto.mdns_ip) or std.mem.eql(u8, &dst_ip, &g_lease.ip)) {
-            if (mdns.parseQuery(payload)) |q| {
-                var resp: [64]u8 = undefined;
-                const rlen = mdns.buildResponse(&resp, if (q.unicast) q.txid else 0, g_lease.ip);
-                const reply_ip = if (q.unicast) src_ip else proto.mdns_ip;
-                const reply_port = if (q.unicast) src_port else mdns.mdns_port;
-                sendUdp(reply_ip, mdns.mdns_port, reply_port, resp[0..rlen], 255);
-            }
+    if (dst_port == mdns.mdns_port and g_dhcp_state == .bound and
+        (std.mem.eql(u8, &dst_ip, &proto.mdns_ip) or std.mem.eql(u8, &dst_ip, &g_lease.ip)))
+    {
+        if (mdns.parseQuery(payload)) |q| {
+            var resp: [64]u8 = undefined;
+            const rlen = mdns.buildResponse(&resp, if (q.unicast) q.txid else 0, g_lease.ip);
+            sendUdp(if (q.unicast) src_ip else proto.mdns_ip, mdns.mdns_port, if (q.unicast) src_port else mdns.mdns_port, resp[0..rlen], 255);
         }
     }
 }

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const os = @import("../os.zig");
 const proto = @import("proto.zig");
 
 const is_esp = builtin.os.tag == .freestanding;
@@ -27,11 +28,16 @@ pub const RxSlot = struct {
 var g_rx_ring: ?[]RxSlot = null;
 var g_rx_w: usize = 0;
 var g_rx_r: usize = 0;
+var g_rx_notify_task: ?os.TaskHandle = null;
 
 pub fn init(alloc: std.mem.Allocator) !void {
     if (!is_esp) return;
     g_rx_ring = try alloc.alloc(RxSlot, rx_ring_cap);
     _ = esp_l2.esp_wifi_internal_reg_rxcb(wifi_if_sta, wifiRxCallback);
+}
+
+pub fn setRxNotifyTask(task: ?os.TaskHandle) void {
+    @atomicStore(?os.TaskHandle, &g_rx_notify_task, task, .release);
 }
 
 pub fn notifyGotIp() void {
@@ -52,6 +58,9 @@ fn wifiRxCallback(buffer: ?*anyopaque, len: u16, eb: ?*anyopaque) callconv(.c) c
         @memcpy(slot.data[0..len], src[0..len]);
         slot.len = len;
         @atomicStore(usize, &g_rx_w, w +% 1, .release);
+        if (@atomicLoad(?os.TaskHandle, &g_rx_notify_task, .acquire)) |task| {
+            os.notify(task);
+        }
     }
     return 0;
 }
@@ -109,4 +118,26 @@ pub fn arpLookup(ip: [4]u8) ?[6]u8 {
         if (e.valid and std.mem.eql(u8, &e.ip, &ip)) return e.mac;
     }
     return null;
+}
+
+pub fn sendArpRequest(src_mac: [6]u8, src_ip: [4]u8, target_ip: [4]u8) void {
+    var frame: [64]u8 = undefined;
+    const n = proto.buildArpFrame(&frame, 1, src_mac, src_ip, proto.zero_mac, target_ip);
+    sendRawFrame(frame[0..n]);
+}
+
+pub fn handleArp(pkt: []const u8, local_mac: [6]u8, local_ip: [4]u8, is_bound: bool) void {
+    if (pkt.len < proto.arp_pkt_len) return;
+    const op = proto.readU16(pkt[6..8]);
+    const sender_mac = pkt[8..14][0..6].*;
+    const sender_ip = pkt[14..18][0..4].*;
+    const target_ip = pkt[24..28][0..4].*;
+
+    arpPut(sender_ip, sender_mac);
+
+    if (op == 1 and is_bound and std.mem.eql(u8, &target_ip, &local_ip)) {
+        var reply: [64]u8 = undefined;
+        const n = proto.buildArpFrame(&reply, 2, local_mac, local_ip, sender_mac, sender_ip);
+        sendRawFrame(reply[0..n]);
+    }
 }

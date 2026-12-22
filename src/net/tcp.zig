@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const proto = @import("proto.zig");
+const tcp_ooo = @import("tcp_ooo.zig");
 
 pub const max_conns: usize = 6;
 pub const max_mss: usize = 1400;
@@ -56,9 +57,10 @@ pub const Conn = struct {
     rx_head: usize = 0,
     rx_tail: usize = 0,
 
-    // TX 未确认重传缓冲
+    // TX 未确认重传缓冲与乱序重组队列
     tx_buf: [tx_buf_cap]u8 = undefined,
     tx_len: usize = 0,
+    ooo: tcp_ooo.Queue = .{},
 
     pub fn rxAvailable(self: *const Conn) usize {
         return self.rx_head -% self.rx_tail;
@@ -97,6 +99,7 @@ pub const Conn = struct {
         self.rx_tail = 0;
         self.tx_len = 0;
         self.retries = 0;
+        self.ooo.reset();
     }
 };
 
@@ -116,6 +119,13 @@ pub const Engine = struct {
         for (0..max_conns) |i| {
             self.conns[i].rx_buf = pool[i * per_conn_cap .. (i + 1) * per_conn_cap];
             self.conns[i].rx_mask = per_conn_cap - 1;
+        }
+    }
+
+    pub fn attachOooBuffers(self: *Engine, pool: []u8) void {
+        std.debug.assert(pool.len >= max_conns * tcp_ooo.bytes_per_conn);
+        for (0..max_conns) |i| {
+            self.conns[i].ooo.attach(pool[i * tcp_ooo.bytes_per_conn .. (i + 1) * tcp_ooo.bytes_per_conn]);
         }
     }
 
@@ -302,15 +312,15 @@ pub const Engine = struct {
         }
     }
 
-    /// 处理收到的 IPv4 TCP 报文
-    pub fn onSegment(self: *Engine, src_ip: [4]u8, seg: []const u8, now_ms: u32) void {
-        if (seg.len < 20) return;
+    /// 处理收到的 IPv4 TCP 报文；返回发生状态/数据变化的连接索引（供上层事件唤醒）
+    pub fn onSegment(self: *Engine, src_ip: [4]u8, seg: []const u8, now_ms: u32) ?usize {
+        if (seg.len < 20) return null;
         const src_port = proto.readU16(seg[0..2]);
         const dst_port = proto.readU16(seg[2..4]);
         const seq = proto.readU32(seg[4..8]);
         const ack = proto.readU32(seg[8..12]);
         const hdr_len: usize = @as(usize, seg[12] >> 4) * 4;
-        if (hdr_len < 20 or hdr_len > seg.len) return;
+        if (hdr_len < 20 or hdr_len > seg.len) return null;
         const flags = seg[13];
         const wnd = proto.readU16(seg[14..16]);
         const payload = seg[hdr_len..];
@@ -328,7 +338,7 @@ pub const Engine = struct {
         // 2. 新入站连接 (SYN -> 监听端口)
         if (match_idx == null) {
             if ((flags & flag_syn) != 0 and (flags & flag_ack) == 0 and self.listen_port != 0 and dst_port == self.listen_port) {
-                const idx = self.allocSlot() orelse return;
+                const idx = self.allocSlot() orelse return null;
                 const c = &self.conns[idx];
                 c.reset();
                 c.in_use = true;
@@ -344,15 +354,16 @@ pub const Engine = struct {
                 c.last_tx_ms = now_ms;
                 self.sendSegment(c, flag_syn | flag_ack, c.snd_una, c.rcv_nxt, &.{}, true);
             }
-            return;
+            return null;
         }
 
-        const c = &self.conns[match_idx.?];
+        const idx = match_idx.?;
+        const c = &self.conns[idx];
         if ((flags & flag_rst) != 0) {
             c.peer_closed = true;
             c.state = .closed;
             if (c.local_closed or c.rxAvailable() == 0) c.reset();
-            return;
+            return idx;
         }
 
         c.peer_wnd = wnd;
@@ -396,7 +407,7 @@ pub const Engine = struct {
                     }
                 }
 
-                // 处理有序数据段（支持部分重叠去重）
+                // 处理有序数据段（支持部分重叠去重）+ 乱序段缓存重组
                 var need_ack = false;
                 if (payload.len > 0) {
                     const diff: i32 = @bitCast(seq -% c.rcv_nxt);
@@ -405,10 +416,11 @@ pub const Engine = struct {
                         if (skip < payload.len) {
                             const pushed = c.rxPush(payload[skip..]);
                             c.rcv_nxt +%= @intCast(pushed);
+                            c.ooo.drain(&c.rcv_nxt, c, Conn.rxPush);
                         }
                         need_ack = true;
                     } else {
-                        // 乱序包：重发当前 rcv_nxt 的 ACK 触发快速重传
+                        _ = c.ooo.insert(seq, payload);
                         need_ack = true;
                     }
                 }
@@ -437,6 +449,7 @@ pub const Engine = struct {
             },
             .closed => {},
         }
+        return idx;
     }
 
     fn sendSegment(

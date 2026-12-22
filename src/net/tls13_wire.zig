@@ -51,9 +51,10 @@ pub fn buildClientHello(
     @memcpy(out[pos .. pos + 32], session_id);
     pos += 32;
 
+    // 优先 ChaCha20-Poly1305 (0x1303)：32-bit Xtensa 无硬件 AES-NI 时软件吞吐显著高于 AES-GCM
     putU16(out, &pos, 4);
-    putU16(out, &pos, 0x1301);
     putU16(out, &pos, 0x1303);
+    putU16(out, &pos, 0x1301);
 
     out[pos] = 1;
     out[pos + 1] = 0;
