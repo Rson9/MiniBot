@@ -453,7 +453,7 @@ const BRANDS = [
 ];
 
 let mockState = {
-  wifi:'connected', ssid:'MyHome-2.4G', ip:'192.168.1.105', ap:false, ble:true,
+  wifi:'connected', ssid:'MyHome-2.4G', ip:'192.168.1.105', host:'minibot.local', ble:true,
   brightness:85, volume:75, heap_kb:8142, uptime_s:1426,
   server_proto:0, realtime_mode:0, server_url:'wss://api.tenclass.net/xiaozhi/v1/', server_has_token:true,
   ir_devices:[
@@ -649,7 +649,7 @@ async function refresh(){
     st_dot.className = 'dot' + (ok ? '' : ' warn');
     st_short.textContent = ok ? '在线' : (d.ble ? '蓝牙配网' : d.wifi);
     v_ssid.textContent = d.ssid || '未连接';
-    v_ip.textContent = d.ip ? (d.host ? d.host + ' · ' + d.ip : d.ip) : (d.host || '-');
+    v_ip.textContent = d.ip ? `${d.host} · ${d.ip}` : d.host;
     v_mem.textContent = d.heap_kb + ' KB';
     v_up.textContent = fmtUp(d.uptime_s||0);
 

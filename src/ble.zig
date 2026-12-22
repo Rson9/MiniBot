@@ -3,11 +3,10 @@
 //! 广播名: MiniBot
 //! 自定义 GATT 服务 UUID: 0xFFF0
 //!   - 0xFFF1 (Write / Write-No-Rsp):
-//!       * JSON 配网指令 (兼容 Web Bluetooth / 微信小程序 / 手机 BLE 工具):
+//!       * JSON 配网指令 (Web Bluetooth / 微信小程序 / 手机 BLE 工具):
 //!           {"cmd":"scan"}
 //!           {"cmd":"status"}
 //!           {"cmd":"provision","ssid":"...","pass":"...","server_url":"ws://...","server_token":"em_...","server_proto":1,"realtime_mode":0}
-//!       * 兼容旧版纯文本: "SSID\nPASSWORD" 或 "SSID:PASSWORD"
 //!   - 0xFFF2 (Read + Notify):
 //!       * 实时推送/读取 JSON 状态: {"state":"connected","ip":"192.168.1.5","ssid":"...","mac":"...","url":"http://192.168.1.5/"}
 //!       * 扫描结果推送: {"state":"scan_done","aps":[{"s":"SSID","r":-52,"o":false},...]}
@@ -459,27 +458,12 @@ fn onWifiProvisionAccess(_: u16, _: u16, ctxt: *BleGattAccessCtxt, _: ?*anyopaqu
     const payload = std.mem.trim(u8, buf[0..total], " \r\n\t");
     if (payload.len == 0) return 0;
 
-    // 1. 商业级 JSON 配网与指令协议
-    if (payload[0] == '{') {
-        handleJsonProvision(payload);
+    if (payload[0] != '{') {
+        log.warn("BLE 配网格式错误，仅支持 JSON 指令", .{});
         return 0;
     }
 
-    // 2. 兼容旧版纯文本: "SSID\nPASSWORD" 或 "SSID:PASSWORD"
-    const sep = std.mem.indexOfAny(u8, payload, "\n:") orelse {
-        log.warn("BLE 配网格式错误，请发送 JSON 或 SSID\\nPASSWORD", .{});
-        return 0;
-    };
-
-    const ssid = std.mem.trim(u8, payload[0..sep], " \r\n\t");
-    const pass = std.mem.trim(u8, payload[sep + 1 ..], " \r\n\t");
-    if (ssid.len == 0) return 0;
-
-    log.info("收到 BLE Wi-Fi 配网指令: SSID={s}", .{ssid});
-    wifi.saveAndConnect(ssid, pass) catch |err| {
-        log.err("BLE 配网保存/连接失败: {s}", .{@errorName(err)});
-    };
-    @atomicStore(bool, &pending_status_notify, true, .release);
+    handleJsonProvision(payload);
     return 0;
 }
 

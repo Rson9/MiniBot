@@ -508,7 +508,7 @@ fn buildStatusJson(out: []u8) []const u8 {
 
     appendFmt(out, &pos, "{{\"wifi\":\"{s}\",\"reset\":\"{s}\",\"ssid\":\"", .{ @tagName(wifi.getState()), resetReasonName(rst_r) });
     appendJsonEscaped(out, &pos, wifi.getCurrentSsid());
-    appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"host\":\"minibot.local\",\"ap\":false,\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"realtime_mode\":{d},\"server_url\":\"", .{
+    appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"host\":\"minibot.local\",\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"realtime_mode\":{d},\"server_url\":\"", .{
         wifi.getIpStr(),
         if (ble.isEnabled()) "true" else "false",
         config.settings.brightness,
