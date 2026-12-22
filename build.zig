@@ -80,6 +80,8 @@ pub fn build(b: *std.Build) void {
         .name = "app_zig",
         .root_module = app_mod,
     });
+    app_obj.link_function_sections = true;
+    app_obj.link_data_sections = true;
 
     // 2. 链接 ESP32-S3 预编译底座静态库 -> minibot.elf
     const link_cmd = b.addSystemCommand(&.{

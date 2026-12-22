@@ -367,6 +367,13 @@ details[open] summary{margin-bottom:12px;color:var(--text)}
           <button type="button" onclick="setProto(1)">Realtime</button>
         </div>
       </div>
+      <div class="field" id="rt_mode_field" style="display:none">
+        <label>语音引擎</label>
+        <div class="seg" id="rt_mode_seg" style="grid-template-columns:1fr 1fr;margin-bottom:0">
+          <button type="button" class="on" onclick="setRtMode(0)">三段式 (Pipeline)</button>
+          <button type="button" onclick="setRtMode(1)">原生全双工 (Realtime)</button>
+        </div>
+      </div>
       <div class="field"><label>服务地址</label><input type="text" id="srv_url" placeholder="wss://api.tenclass.net/xiaozhi/v1/"></div>
       <div class="field">
         <label>Token</label>
@@ -448,7 +455,7 @@ const BRANDS = [
 let mockState = {
   wifi:'connected', ssid:'MyHome-2.4G', ip:'192.168.1.105', ap:false, ble:true,
   brightness:85, volume:75, heap_kb:8142, uptime_s:1426,
-  server_proto:0, server_url:'wss://api.tenclass.net/xiaozhi/v1/', server_has_token:true,
+  server_proto:0, realtime_mode:0, server_url:'wss://api.tenclass.net/xiaozhi/v1/', server_has_token:true,
   ir_devices:[
     {id:0, kind:0, brand:0, name:'客厅空调'},
     {id:1, kind:1, brand:0, name:'客厅电视'}
@@ -485,7 +492,7 @@ function mockPost(url, o){
   if(url==='/api/ble'){ mockState.ble = o.on==='1'; return {ok:true}; }
   if(url==='/api/ap'){ mockState.ap = o.on==='1'; return {ok:true}; }
   if(url==='/api/wifi'){ mockState.ssid=o.ssid; mockState.wifi='connected'; return {ok:true,msg:'已连接 '+o.ssid}; }
-  if(url==='/api/server'){ mockState.server_proto=+o.proto; mockState.server_url=o.url; if(o.token) mockState.server_has_token=true; return {ok:true}; }
+  if(url==='/api/server'){ mockState.server_proto=+o.proto; if(o.rt_mode!==undefined) mockState.realtime_mode=+o.rt_mode; mockState.server_url=o.url; if(o.token) mockState.server_has_token=true; return {ok:true}; }
   if(url==='/api/ir/device/add'){
     const id = mockState.ir_devices.length ? Math.max(...mockState.ir_devices.map(d=>d.id))+1 : 0;
     mockState.ir_devices.push({id, kind:+o.kind, brand:+o.brand, name:o.name});
@@ -517,22 +524,31 @@ function wifiSvg(rssi){
 }
 const lockSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
 
+let lastAps = [];
 async function scanWifi(){
   scan_ico.classList.add('spin'); scan_txt.textContent = '扫描中';
   try{
     let aps;
     if(IS_PREVIEW){ await new Promise(r=>setTimeout(r,450)); aps = mockAps; }
     else { aps = (await (await fetch('/api/wifi/scan')).json()).aps || []; }
+    lastAps = aps;
     wifi_list.innerHTML = aps.length
-      ? aps.map(a => {
+      ? aps.map((a, i) => {
           const isCur = cur.ssid && cur.ssid === a.ssid && cur.wifi === 'connected';
-          return `<div class="row tap" onclick="pickWifi(${JSON.stringify(a.ssid)},${a.open})">`
-            + `<div class="row-l"><div class="row-title">${a.ssid}</div>${isCur?'<div class="row-cur">已连接 ✓</div>':''}</div>`
+          const safeSsid = String(a.ssid).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+          return `<div class="row tap" onclick="pickWifiIdx(${i})">`
+            + `<div class="row-l"><div class="row-title">${safeSsid}</div>${isCur?'<div class="row-cur">已连接 ✓</div>':''}</div>`
             + `<div class="row-r">${a.open?'':lockSvg}${wifiSvg(a.rssi)}</div></div>`;
         }).join('')
       : '<div style="text-align:center;padding:24px 0;color:var(--sub);font-size:13.5px">未发现 Wi-Fi</div>';
   }catch(e){ tip('扫描失败'); }
   scan_ico.classList.remove('spin'); scan_txt.textContent = '刷新';
+}
+
+function pickWifiIdx(i){
+  const a = lastAps[i];
+  if(!a) return;
+  pickWifi(a.ssid, !!a.open);
 }
 
 function pickWifi(ssid, isOpen){
@@ -592,19 +608,24 @@ async function saveDisp(){
 async function toggleBle(){ const next = sw_ble.checked; await post('/api/ble',{on:next?'1':'0'}); tip(next?'蓝牙已开':'蓝牙已关'); refresh(); }
 const PROTO_HINTS = [
   'wss://api.tenclass.net/xiaozhi/v1/',
-  'wss://api.openai.com/v1/realtime'
+  'ws://192.168.1.8:3000/v1/realtime'
 ];
-let pickProto = 0;
+let pickProto = 0, pickRtMode = 0;
 function setProto(p){
   pickProto = p;
   document.querySelectorAll('#proto_seg button').forEach((b,i)=>b.classList.toggle('on',i===p));
+  rt_mode_field.style.display = (p === 1) ? 'block' : 'none';
   srv_url.placeholder = PROTO_HINTS[p] || 'ws://...';
+}
+function setRtMode(m){
+  pickRtMode = m;
+  document.querySelectorAll('#rt_mode_seg button').forEach((b,i)=>b.classList.toggle('on',i===m));
 }
 function toggleTokVis(){ srv_tok.type = srv_tok.type === 'password' ? 'text' : 'password'; }
 async function saveServer(){
-  await post('/api/server', {proto:pickProto, url:srv_url.value.trim(), token:srv_tok.value.trim()});
+  await post('/api/server', {proto:pickProto, rt_mode:pickRtMode, url:srv_url.value.trim(), token:srv_tok.value.trim()});
   srv_tok.value = '';
-  tip('已保存'); refresh();
+  tip('已保存并重连'); refresh();
 }
 async function startWakeEnroll(){
   await post('/api/wake/enroll',{});
@@ -644,6 +665,7 @@ async function refresh(){
     if(!initAi){
       initAi = true;
       setProto(d.server_proto || 0);
+      setRtMode(d.realtime_mode || 0);
       srv_url.value = d.server_url || '';
       srv_tok.placeholder = d.server_has_token ? '已配置（留空不变）' : '访问密钥（可选）';
     }

@@ -54,8 +54,8 @@ pub const RefRing = struct {
             @memset(out, 0);
             return false;
         }
-        // 避免队列积压滞后超过 120ms，自动追赶最新参考
-        const max_lag: usize = 1920;
+        // 保留 I2S TX DMA (160ms) 自然延迟对齐，仅在积压超过 220ms 时追赶
+        const max_lag: usize = 3520;
         if (avail > max_lag) {
             r = w -% out.len;
         }
@@ -102,6 +102,8 @@ pub const AecFilter = struct {
     x_hist: [taps]f32 = @splat(0),
     hist_pos: usize = 0,
     mu: f32 = 0.25,
+    ref_peak_hist: [16]f32 = @splat(0), // 覆盖 320ms (I2S TX DMA 160ms + RX 20ms + 腔体余振) 喇叭峰值包络
+    ref_peak_idx: u8 = 0,
 
     /// 处理单帧：in_out 为麦克风输入（原地输出回声消除后的干净信号），ref 为喇叭参考
     /// 返回: .{ far_active, barge_in }
@@ -118,17 +120,35 @@ pub const AecFilter = struct {
         const nf: f32 = @floatFromInt(n);
         const ref_rms = @sqrt(ref_pow_sum / nf);
         const mic_rms = @sqrt(mic_pow_sum / nf);
-        const far_active = ref_rms > 0.008;
 
-        // 远端完全静音时直接旁路，零开销
+        self.ref_peak_hist[self.ref_peak_idx] = ref_rms;
+        self.ref_peak_idx = (self.ref_peak_idx + 1) % @as(u8, @intCast(self.ref_peak_hist.len));
+        var recent_ref_peak: f32 = ref_rms;
+        for (self.ref_peak_hist) |p| {
+            if (p > recent_ref_peak) recent_ref_peak = p;
+        }
+
+        const ref_now_active = ref_rms > 0.008;
+        const far_active = ref_now_active or (recent_ref_peak > 0.012);
+
+        // 远端完全静音（含 DMA 尾音已排空）时直接旁路，零开销
         if (!far_active) {
             return .{ .far_active = false, .barge_in = false };
         }
 
+        // 近端插话初判：精准卡在 100% 音量喇叭自耦合上限 (~0.075 / 1.65x) 之上、正常插话人声 (~0.10+) 之下，兼顾零自打断与开口即断
+        const prelim_double_talk = mic_rms > @max(recent_ref_peak * 1.92, 0.102);
+        if (!ref_now_active) {
+            if (!prelim_double_talk) {
+                for (0..n) |i| {
+                    in_out[i] *= 0.16;
+                }
+            }
+            return .{ .far_active = true, .barge_in = prelim_double_talk };
+        }
+
         // 先跑一轮自适应滤波得到残差，并统计残差能量判断是否发生双讲（用户插话）
         var err_pow_sum: f32 = 0;
-        // 粗判近端大声插话（Geigel DTD 近似：麦克风显著强于参考或残差大幅跃升）
-        const prelim_double_talk = mic_rms > ref_rms * 1.45 and mic_rms > 0.04;
 
         for (0..n) |i| {
             self.x_hist[self.hist_pos] = ref[i];
@@ -161,8 +181,8 @@ pub const AecFilter = struct {
         }
 
         const err_rms = @sqrt(err_pow_sum / nf);
-        // 双讲打断判定：消除回声后的残差仍明显高于门限，说明近端确实有人在开口插话
-        const barge_in = (err_rms > 0.032 and err_rms > ref_rms * 0.45) or prelim_double_talk;
+        // 双讲打断判定：AEC 抵消回声后的近端残差高于近 320ms 喇叭包络 1.68x 且超过 0.092 门限，彻底杜绝喇叭尾音自问自答
+        const barge_in = (err_rms > 0.092 and err_rms > recent_ref_peak * 1.68) or prelim_double_talk;
 
         // 单讲播音期间（无用户插话），对微弱残余回声做平滑压制 (-16 dB)
         if (!barge_in) {
@@ -184,9 +204,11 @@ pub const AudioFrontEnd = struct {
     speech_hangover: u8 = 0,
     barge_in_streak: u8 = 0,
     gain_smooth: f32 = 1.0,
+    mic_f: [960]f32 = @splat(0),
+    ref_f: [960]f32 = @splat(0),
 
     /// 原地处理一帧 16-bit PCM 麦克风音频（推荐 20ms~60ms = 320~960 样本）
-    /// mic_pcm: 输入原始麦波形，输出去直流+回声消除+软门限降噪后的干净 PCM
+    /// mic_pcm: 输入原始麦波形，输出去直流+回声消除+清晰增益后的干净 PCM
     /// ref_pcm: 同步从 RefRing 取出的喇叭参考波形
     pub fn process(self: *AudioFrontEnd, mic_pcm: []i16, ref_pcm: []const i16) FrameResult {
         const n = @min(mic_pcm.len, ref_pcm.len);
@@ -196,8 +218,8 @@ pub const AudioFrontEnd = struct {
 
         const max_chunk = 960;
         const cnt = @min(n, max_chunk);
-        var mic_f: [max_chunk]f32 = undefined;
-        var ref_f: [max_chunk]f32 = undefined;
+        const mic_f = self.mic_f[0..cnt];
+        const ref_f = self.ref_f[0..cnt];
 
         const inv_i16: f32 = 1.0 / 32768.0;
         for (0..cnt) |i| {
@@ -221,9 +243,9 @@ pub const AudioFrontEnd = struct {
         const rms = @sqrt(pow_sum / @as(f32, @floatFromInt(cnt)));
         const zcr = @as(f32, @floatFromInt(zero_crossings)) / @as(f32, @floatFromInt(cnt));
 
-        // 3. 自适应底噪跟踪（仅在非远端播音、非人声高能量时慢速更新）
-        const snr_thresh = @max(self.noise_floor * 2.6, 0.018);
-        const voice_zcr_ok = zcr >= 0.015 and zcr <= 0.42;
+        // 3. 自适应底噪跟踪（放宽过零率上限至 0.78，完整覆盖普通话 x/sh/s/q/c 清擦音辅音！）
+        const snr_thresh = @max(self.noise_floor * 2.5, 0.016);
+        const voice_zcr_ok = zcr >= 0.010 and zcr <= 0.78;
         const raw_speech = (rms > snr_thresh) and voice_zcr_ok;
 
         if (!aec_res.far_active) {
@@ -232,28 +254,30 @@ pub const AudioFrontEnd = struct {
             } else if (!raw_speech) {
                 self.noise_floor = self.noise_floor * 0.985 + rms * 0.015;
             }
-            self.noise_floor = std.math.clamp(self.noise_floor, 0.004, 0.06);
+            self.noise_floor = std.math.clamp(self.noise_floor, 0.004, 0.05);
         }
 
-        // 4. 挂起平滑（防止字间短停顿误切断）& 连续双讲防抖（连续 2 帧确认真插话）
+        // 4. 挂起平滑（防止字间短停顿误切断）& 连续双讲防抖
         if (raw_speech) {
-            self.speech_hangover = 6;
+            self.speech_hangover = 5;
         } else if (self.speech_hangover > 0) {
             self.speech_hangover -= 1;
         }
         const speech = raw_speech or (self.speech_hangover > 0);
 
+        // 漏积分双讲确认 (+2 / -1, 阈值 10 ≈ 100ms 人声)：容忍汉语字间辅音停顿，同时过滤单帧喇叭爆破音尖峰
         if (aec_res.far_active and aec_res.barge_in) {
-            if (self.barge_in_streak < 10) self.barge_in_streak += 1;
-        } else {
-            self.barge_in_streak = 0;
+            self.barge_in_streak = @min(self.barge_in_streak + 2, 16);
+        } else if (self.barge_in_streak > 0) {
+            self.barge_in_streak -= 1;
         }
-        const confirmed_barge_in = self.barge_in_streak >= 2;
+        const confirmed_barge_in = aec_res.far_active and (self.barge_in_streak >= 10);
 
-        // 5. 软门限降噪（平滑增益，避免咔哒爆音）
-        const target_gain: f32 = if (speech or confirmed_barge_in) 1.0 else 0.18;
+        // 5. 输出增益：单讲收音时保持连续自然波形（1.35x 清晰度增益，严禁 0.18 硬门限切碎辅音导致 ASR 误识！）；
+        //    仅在远端喇叭播音且无插话时配合 AEC 进一步压低残余回声。
+        const target_gain: f32 = if (!aec_res.far_active or confirmed_barge_in) 1.35 else 0.18;
         for (0..cnt) |i| {
-            self.gain_smooth = self.gain_smooth * 0.96 + target_gain * 0.04;
+            self.gain_smooth = self.gain_smooth * 0.95 + target_gain * 0.05;
             const out_val = std.math.clamp(mic_f[i] * self.gain_smooth * 32767.0, -32768.0, 32767.0);
             mic_pcm[i] = @intFromFloat(out_val);
         }
@@ -357,7 +381,7 @@ pub fn upsample16kTo24k(in_16k: []const i16, out_24k: []i16) []i16 {
     return out_24k[0..oi];
 }
 
-/// 将 24kHz mono PCM16 降采样至 16kHz (精确 3:2 比例，支持原地复用同一缓冲区，用于 Realtime / EchoMe 下行)
+/// 将 24kHz mono PCM16 降采样至 16kHz (精确 3:2 比例 + 3-tap 抗混叠低通滤波，支持原地复用同一缓冲区)
 pub fn downsample24kTo16k(in_24k: []const i16, out_16k: []i16) []i16 {
     const out_len = @min((in_24k.len * 2) / 3, out_16k.len);
     if (in_24k.len == 0 or out_len == 0) return out_16k[0..0];
@@ -365,12 +389,15 @@ pub fn downsample24kTo16k(in_24k: []const i16, out_16k: []i16) []i16 {
     var oi: usize = 0;
     var ii: usize = 0;
     while (oi < out_len and ii < in_24k.len) {
-        out_16k[oi] = in_24k[ii];
+        const s_prev: i32 = if (ii > 0) in_24k[ii - 1] else in_24k[0];
+        const s0: i32 = in_24k[ii];
+        const s1: i32 = in_24k[@min(ii + 1, in_24k.len - 1)];
+        const s2: i32 = in_24k[@min(ii + 2, in_24k.len - 1)];
+
+        out_16k[oi] = @intCast(@divTrunc(s_prev + 2 * s0 + s1, 4));
         oi += 1;
         if (oi < out_len) {
-            const a: i32 = in_24k[@min(ii + 1, in_24k.len - 1)];
-            const b: i32 = in_24k[@min(ii + 2, in_24k.len - 1)];
-            out_16k[oi] = @intCast(@divTrunc(a + b, 2));
+            out_16k[oi] = @intCast(@divTrunc(s1 + s2, 2));
             oi += 1;
         }
         ii += 3;

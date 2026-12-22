@@ -27,11 +27,17 @@ pub const ServerProto = enum(u8) {
     realtime = 1, // OpenAI Realtime / 兼容实时语音协议
 };
 
+pub const RealtimeMode = enum(u8) {
+    pipeline = 0, // 三段式引擎 (ASR + LLM + TTS)
+    realtime = 1, // 原生端到端全双工语音模型 (如 MOSS-Live / OpenAI Realtime)
+};
+
 pub const Settings = struct {
-    ble_enabled: bool = true,
+    ble_enabled: bool = false, // 默认关闭 BLE 让 Wi-Fi 独占 2.4GHz 射频 (WIFI_PS_NONE 2ms 低延迟语音)
     brightness: u8 = 100, // 0..100
     volume: u8 = 80, // 0..100
     server_proto: ServerProto = .xiaozhi,
+    realtime_mode: RealtimeMode = .pipeline,
     server_url: [160]u8 = @splat(0),
     server_url_len: usize = 0,
     server_token: [160]u8 = @splat(0),
@@ -90,7 +96,7 @@ pub fn loadAll() void {
     if (sys.nvs_open(ns_cfg, sys.NVS_READONLY, &h) == sys.ESP_OK) {
         defer sys.nvs_close(h);
 
-        var flags: [4]u8 = .{ 1, 100, 80, 0 };
+        var flags: [5]u8 = .{ 0, 100, 80, 0, 0 };
         var flen: usize = flags.len;
         if (sys.nvs_get_blob(h, "basic", &flags, &flen) == sys.ESP_OK and flen >= 3) {
             settings.ble_enabled = (flags[0] != 0);
@@ -98,6 +104,9 @@ pub fn loadAll() void {
             settings.volume = @min(flags[2], 100);
             if (flen >= 4) {
                 settings.server_proto = std.enums.fromInt(ServerProto, flags[3]) orelse .xiaozhi;
+            }
+            if (flen >= 5) {
+                settings.realtime_mode = std.enums.fromInt(RealtimeMode, flags[4]) orelse .pipeline;
             }
         }
 
@@ -143,15 +152,16 @@ pub fn loadAll() void {
         if (wloaded > 0) log.info("已加载 {d} 条离线自定义唤醒词模板", .{wloaded});
     }
 
-    log.info("配置就绪: BLE={s}, 亮度={d}%, 音量={d}%, 协议={s}", .{
+    log.info("配置就绪: BLE={s}, 亮度={d}%, 音量={d}%, 协议={s}({s})", .{
         if (settings.ble_enabled) "开" else "关",
         settings.brightness,
         settings.volume,
         @tagName(settings.server_proto),
+        @tagName(settings.realtime_mode),
     });
 }
 
-/// 保存基础参数 (BLE / 亮度 / 音量 / 协议)
+/// 保存基础参数 (BLE / 亮度 / 音量 / 协议 / 引擎模式)
 pub fn saveBasic() !void {
     var h: sys.nvs_handle_t = 0;
     try idf.err.espCheckError(sys.nvs_open(ns_cfg, sys.NVS_READWRITE, &h));
@@ -162,15 +172,19 @@ pub fn saveBasic() !void {
         settings.brightness,
         settings.volume,
         @intFromEnum(settings.server_proto),
+        @intFromEnum(settings.realtime_mode),
     };
     try idf.err.espCheckError(sys.nvs_set_blob(h, "basic", &flags, flags.len));
     try idf.err.espCheckError(sys.nvs_commit(h));
 }
 
-/// 保存语音服务端配置 (协议 / 地址 / Token)
-pub fn saveServer(proto: ServerProto, url: []const u8, token: []const u8) !void {
+/// 保存语音服务端配置 (协议 / Realtime 引擎模式 / 地址 / Token)
+pub fn saveServer(proto: ServerProto, rt_mode: RealtimeMode, url: ?[]const u8, token: []const u8) !void {
     settings.server_proto = proto;
-    copyField(&settings.server_url, &settings.server_url_len, url);
+    settings.realtime_mode = rt_mode;
+    if (url) |u| {
+        copyField(&settings.server_url, &settings.server_url_len, u);
+    }
     if (token.len > 0) {
         copyField(&settings.server_token, &settings.server_token_len, token);
     }
@@ -182,7 +196,7 @@ pub fn saveServer(proto: ServerProto, url: []const u8, token: []const u8) !void 
     try saveStr(h, "srv_url", settings.serverUrl());
     try saveStr(h, "srv_tok", settings.serverToken());
     try idf.err.espCheckError(sys.nvs_commit(h));
-    log.info("服务配置已保存: proto={s}, url={s}", .{ @tagName(proto), settings.serverUrl() });
+    log.info("服务配置已保存: proto={s}, mode={s}, url={s}", .{ @tagName(proto), @tagName(rt_mode), settings.serverUrl() });
 }
 
 /// 保存红外学习到的原始波形到指定槽位 (0..7)

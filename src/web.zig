@@ -95,6 +95,29 @@ var learn_req_name: [24]u8 = @splat(0);
 var learn_req_name_len: usize = 0;
 var learning_active_slot: i8 = -1;
 var uptime_seconds: u32 = 0;
+var last_reset_reason: i32 = 0;
+
+pub fn setResetReason(r: i32) void {
+    @atomicStore(i32, &last_reset_reason, r, .release);
+}
+
+pub fn resetReasonName(r: i32) []const u8 {
+    return switch (r) {
+        sys.ESP_RST_POWERON => "poweron",
+        sys.ESP_RST_EXT => "ext_pin",
+        sys.ESP_RST_SW => "software",
+        sys.ESP_RST_PANIC => "panic",
+        sys.ESP_RST_INT_WDT => "int_wdt",
+        sys.ESP_RST_TASK_WDT => "task_wdt",
+        sys.ESP_RST_WDT => "other_wdt",
+        sys.ESP_RST_DEEPSLEEP => "deepsleep",
+        sys.ESP_RST_BROWNOUT => "brownout",
+        sys.ESP_RST_USB => "usb",
+        sys.ESP_RST_PWR_GLITCH => "pwr_glitch",
+        sys.ESP_RST_CPU_LOCKUP => "cpu_lockup",
+        else => "unknown",
+    };
+}
 
 pub fn setCurrentMood(m: pet_face.Mood) void {
     @atomicStore(u8, &current_mood_raw, @intFromEnum(m), .release);
@@ -117,6 +140,22 @@ pub fn takePendingMood() ?pet_face.Mood {
 pub fn takePendingBrightness() ?u8 {
     const raw = @atomicRmw(u8, &pending_brightness_raw, .Xchg, 0xFF, .acq_rel);
     return if (raw == 0xFF) null else raw;
+}
+
+/// 供语音/MCP/FC 工具实时调节屏幕亮度并触发延迟 NVS 落盘
+pub fn requestBrightness(val: u8) void {
+    const clamped = @min(val, 100);
+    config.settings.brightness = clamped;
+    @atomicStore(u8, &pending_brightness_raw, clamped, .release);
+    @atomicStore(bool, &pending_basic_save, true, .release);
+}
+
+/// 供语音/MCP/FC 工具实时调节音量并触发提示音与延迟 NVS 落盘
+pub fn requestVolume(val: u8) void {
+    const clamped = @min(val, 100);
+    config.settings.volume = clamped;
+    @atomicStore(bool, &pending_volume_beep, true, .release);
+    @atomicStore(bool, &pending_basic_save, true, .release);
 }
 
 pub fn takePendingVolumeBeep() bool {
@@ -328,6 +367,23 @@ fn handleHttpClient(fd: c_int, buf: []u8) void {
             return;
         }
 
+        if (std.mem.eql(u8, path, "/api/say")) {
+            var t_buf: [128]u8 = undefined;
+            const txt = extractFormField(body, "text", &t_buf) orelse "";
+            if (voice.requestSay(txt)) {
+                sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            } else {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"语音服务未连接\"}");
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/ptt")) {
+            voice.toggleListen();
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
         if (std.mem.eql(u8, path, "/api/ir/learn")) {
             var s_buf: [8]u8 = undefined;
             var n_buf: [32]u8 = undefined;
@@ -407,13 +463,20 @@ fn handleHttpClient(fd: c_int, buf: []u8) void {
 
         if (std.mem.eql(u8, path, "/api/server")) {
             var p_buf: [16]u8 = undefined;
+            var m_buf: [16]u8 = undefined;
             var u_buf: [160]u8 = undefined;
             var t_buf: [160]u8 = undefined;
-            const proto_num = std.fmt.parseInt(u8, extractFormField(body, "proto", &p_buf) orelse "0", 10) catch 0;
-            const proto = std.enums.fromInt(config.ServerProto, proto_num) orelse .xiaozhi;
-            const url = extractFormField(body, "url", &u_buf) orelse "";
+            const proto = if (extractFormField(body, "proto", &p_buf)) |ps|
+                (std.enums.fromInt(config.ServerProto, std.fmt.parseInt(u8, ps, 10) catch 0) orelse .xiaozhi)
+            else
+                config.settings.server_proto;
+            const rt_mode = if (extractFormField(body, "rt_mode", &m_buf)) |ms|
+                (std.enums.fromInt(config.RealtimeMode, std.fmt.parseInt(u8, ms, 10) catch 0) orelse .pipeline)
+            else
+                config.settings.realtime_mode;
+            const url = extractFormField(body, "url", &u_buf);
             const token = extractFormField(body, "token", &t_buf) orelse "";
-            config.saveServer(proto, url, token) catch {
+            config.saveServer(proto, rt_mode, url, token) catch {
                 sendResponse(fd, "500 Internal Server Error", "application/json", "{\"ok\":false}");
                 return;
             };
@@ -461,11 +524,12 @@ fn buildStatusJson(out: []u8) []const u8 {
     const mood_enum = std.enums.fromInt(pet_face.Mood, @atomicLoad(u8, &current_mood_raw, .acquire)) orelse .idle;
     const heap_kb = sys.esp_get_free_heap_size() / 1024;
     const up_s = @atomicLoad(u32, &uptime_seconds, .acquire);
+    const rst_r = @atomicLoad(i32, &last_reset_reason, .acquire);
     const learn_slot = @atomicLoad(i8, &learning_active_slot, .acquire);
 
-    appendFmt(out, &pos, "{{\"wifi\":\"{s}\",\"ssid\":\"", .{@tagName(wifi.getState())});
+    appendFmt(out, &pos, "{{\"wifi\":\"{s}\",\"reset\":\"{s}\",\"ssid\":\"", .{ @tagName(wifi.getState()), resetReasonName(rst_r) });
     appendJsonEscaped(out, &pos, wifi.getCurrentSsid());
-    appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"ap\":{s},\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"server_url\":\"", .{
+    appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"ap\":{s},\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"realtime_mode\":{d},\"server_url\":\"", .{
         wifi.getIpStr(),
         if (wifi.isApActive()) "true" else "false",
         if (ble.isEnabled()) "true" else "false",
@@ -476,6 +540,7 @@ fn buildStatusJson(out: []u8) []const u8 {
         up_s,
         learn_slot,
         @intFromEnum(config.settings.server_proto),
+        @intFromEnum(config.settings.realtime_mode),
     });
     appendJsonEscaped(out, &pos, config.settings.serverUrl());
     appendFmt(out, &pos, "\",\"server_has_token\":{s},\"voice_connected\":{s},\"wake_count\":{d},\"wake_enrolling\":{d},\"wake_builtin\":{s},\"ir_slots\":[", .{

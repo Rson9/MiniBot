@@ -28,7 +28,9 @@ fn appMain() callconv(.c) void {
 }
 
 fn run() !void {
-    log.info("=== MiniBot 启动 ===", .{});
+    const rst = sys.esp_reset_reason();
+    web.setResetReason(@intCast(rst));
+    log.info("=== MiniBot 启动 (reset={s}/{d}) ===", .{ web.resetReasonName(@intCast(rst)), rst });
     log.info("Zig {s} | CPU: {s}", .{ @as([]const u8, builtin.zig_version_string), builtin.cpu.model.name });
 
     // 1. 初始化 NVS 并加载持久化配置 (蓝牙/亮度/音量/AI/红外码本)
@@ -41,8 +43,8 @@ fn run() !void {
     }
     config.loadAll();
 
-    // 2. 使用 PSRAM / 内部堆分配 240x240 RGB565 帧缓冲 (115 KB)
-    var heap = idf.heap.HeapCapsAllocator.init(.{ .@"8bit" = true });
+    // 2. 强制从 8MB Octal PSRAM 分配 240x240 RGB565 帧缓冲 (115 KB)，把宝贵的内部 SRAM 全留给 Wi-Fi / BLE / DMA
+    var heap = idf.heap.HeapCapsAllocator.init(.{ .spiram = true, .@"8bit" = true });
     const allocator = heap.allocator();
     const fb = try allocator.alloc(u16, st7789.pixel_count);
     defer allocator.free(fb);
@@ -262,11 +264,15 @@ fn run() !void {
         }
         was_boot = boot_now;
 
-        // TTP223 摸头互动
+        // TTP223 摸头互动（说话中摸头可直接打断闭嘴；待机时摸头切换表情）
         const touch_now = touch_pin.read();
         if (touch_now and !was_touch) {
-            mood_idx = (mood_idx + 1) % moods.len;
-            face.mood = moods[mood_idx];
+            if (voice.isConnected() and snd.isPlaying()) {
+                voice.toggleListen();
+            } else {
+                mood_idx = (mood_idx + 1) % moods.len;
+                face.mood = moods[mood_idx];
+            }
         }
         was_touch = touch_now;
 
