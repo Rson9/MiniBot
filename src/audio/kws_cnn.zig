@@ -11,7 +11,7 @@ const kws = @import("kws.zig");
 
 pub const win_frames: usize = 50; // 50 * 20ms = 1.0s 滑动窗
 pub const mfcc_dim: usize = kws.mfcc_dim; // 12
-pub const stride_frames: usize = 5; // 每 5 帧 (100ms) 运行一次推理
+pub const stride_frames: usize = 3; // 每 3 帧 (60ms) 运行一次推理，提升快语速唤醒命中率
 
 pub const model_magic = [4]u8{ 'M', 'K', 'W', 'S' };
 pub const model_version: u16 = 1;
@@ -168,7 +168,11 @@ pub const CnnWakeDetector = struct {
                     }
                     const prob = self.inferCurrentWindow(m);
                     if (prob > last_score) last_score = prob;
-                    if (prob >= m.threshold) {
+                    if (prob >= 0.93) {
+                        triggered = true;
+                        self.reset();
+                        break;
+                    } else if (prob >= m.threshold * 0.92) {
                         self.hit_streak +|= 1;
                         if (self.hit_streak >= 2) {
                             triggered = true;

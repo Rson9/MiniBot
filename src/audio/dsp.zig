@@ -54,10 +54,11 @@ pub const RefRing = struct {
             @memset(out, 0);
             return false;
         }
-        // 保留 I2S TX DMA (160ms) 自然延迟对齐，仅在积压超过 220ms 时追赶
+        // 保留 I2S TX DMA (160ms = 2560 样本) 自然延迟对齐，仅在积压超过 220ms 时裁回 160ms 对齐点（严禁裁到 20ms 导致参考信号超前喇叭！）
         const max_lag: usize = 3520;
+        const target_lag: usize = 2560;
         if (avail > max_lag) {
-            r = w -% out.len;
+            r = w -% target_lag;
         }
         const n = @min(out.len, w -% r);
         for (0..n) |i| {
