@@ -13,6 +13,7 @@ const wifi = @import("wifi.zig");
 const audio = @import("audio.zig");
 const dsp = @import("dsp.zig");
 const kws = @import("kws.zig");
+const kws_cnn = @import("kws_cnn.zig");
 const pet_face = @import("pet_face.zig");
 const ir = @import("ir.zig");
 
@@ -185,6 +186,9 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     const detector = alloc.create(kws.WakeDetector) catch return;
     defer alloc.destroy(detector);
     detector.* = kws.WakeDetector.init();
+    const cnn_det = alloc.create(kws_cnn.CnnWakeDetector) catch return;
+    defer alloc.destroy(cnn_det);
+    cnn_det.* = .{};
 
     while (true) {
         @atomicStore(bool, &g_connected, false, .release);
@@ -195,10 +199,10 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
             continue;
         }
 
-        // 2. 未联网或未配置服务端时：若已录制唤醒词，本地继续运行离线唤醒测试（喊出名字会滴一声并切开心表情）
+        // 2. 未联网或未配置服务端时：若已录制自定义词或存在内置 MiniBot 权重，本地继续运行离线唤醒监听
         if (wifi.getState() != .connected or config.settings.serverUrl().len == 0) {
-            if (config.wakeTemplateCount() > 0) {
-                runOfflineWakeMonitor(frontend, detector, pcm_in, ref_in);
+            if (hasAnyWakeWord()) {
+                runOfflineWakeMonitor(frontend, detector, cnn_det, pcm_in, ref_in);
             } else {
                 idf.rtos.Task.delayMs(200);
             }
@@ -213,7 +217,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
         const proto = config.settings.server_proto;
         log.info("正在连接语音服务 ({s}): {s}", .{ @tagName(proto), config.settings.serverUrl() });
 
-        runSession(proto, &url, frontend, detector, rx_buf, pcm_in, ref_in, b64_buf, tx_buf, pcm_out);
+        runSession(proto, &url, frontend, detector, cnn_det, rx_buf, pcm_in, ref_in, b64_buf, tx_buf, pcm_out);
 
         @atomicStore(bool, &g_connected, false, .release);
         pushMood(.idle);
@@ -289,10 +293,15 @@ fn runWakeEnrollLoop(
     }
 }
 
+inline fn hasAnyWakeWord() bool {
+    return config.wakeTemplateCount() > 0 or kws_cnn.isBuiltinReady();
+}
+
 /// 未联网时的离线唤醒词实时监听（喊出唤醒词即滴一声并切开心表情，方便离线验收）
 fn runOfflineWakeMonitor(
     frontend: *dsp.AudioFrontEnd,
     detector: *kws.WakeDetector,
+    cnn_det: *kws_cnn.CnnWakeDetector,
     pcm_in: []i16,
     ref_in: []i16,
 ) void {
@@ -301,10 +310,11 @@ fn runOfflineWakeMonitor(
         return;
     };
     detector.resetUtterance();
+    cnn_det.reset();
     var in_speech = false;
     var silence_cnt: u32 = 0;
 
-    while (getEnrollStep() < 0 and config.wakeTemplateCount() > 0) {
+    while (getEnrollStep() < 0 and hasAnyWakeWord()) {
         if (wifi.getState() == .connected and config.settings.serverUrl().len > 0) return;
 
         const n = snd.readMicPcm16Timeout(pcm_in, 40) catch 0;
@@ -315,26 +325,37 @@ fn runOfflineWakeMonitor(
         _ = snd.popSpeakerRef(ref_s);
         const fe = frontend.process(samples, ref_s);
 
-        if (fe.speech) {
-            if (!in_speech) {
-                in_speech = true;
-                detector.resetUtterance();
-            }
-            silence_cnt = 0;
-            detector.feedSpeechPcm(samples);
-        } else if (in_speech) {
-            silence_cnt += 1;
-            if (silence_cnt >= 6 or detector.frame_count >= kws.max_frames) {
-                in_speech = false;
-                const res = detector.matchTemplates(&config.wake_templates, 0.36);
-                if (res.matched) {
-                    const dist_milli: u32 = @intFromFloat(@max(0.0, res.best_dist * 1000.0));
-                    log.info("离线唤醒命中！(DTW 距离={d}/1000)", .{dist_milli});
-                    snd.triggerBeep();
-                    pushMood(.happy);
-                    idf.rtos.Task.delayMs(500);
+        if (config.wakeTemplateCount() > 0) {
+            if (fe.speech) {
+                if (!in_speech) {
+                    in_speech = true;
+                    detector.resetUtterance();
                 }
-                detector.resetUtterance();
+                silence_cnt = 0;
+                detector.feedSpeechPcm(samples);
+            } else if (in_speech) {
+                silence_cnt += 1;
+                if (silence_cnt >= 6 or detector.frame_count >= kws.max_frames) {
+                    in_speech = false;
+                    const res = detector.matchTemplates(&config.wake_templates, 0.36);
+                    if (res.matched) {
+                        const dist_milli: u32 = @intFromFloat(@max(0.0, res.best_dist * 1000.0));
+                        log.info("离线唤醒命中！(DTW 距离={d}/1000)", .{dist_milli});
+                        snd.triggerBeep();
+                        pushMood(.happy);
+                        idf.rtos.Task.delayMs(500);
+                    }
+                    detector.resetUtterance();
+                }
+            }
+        } else if (kws_cnn.isBuiltinReady()) {
+            const c = cnn_det.feedPcm(&detector.fe, samples);
+            if (c.triggered) {
+                const score_milli: u32 = @intFromFloat(@max(0.0, c.score * 1000.0));
+                log.info("内置唤醒词 {s} 命中！(score={d}/1000)", .{ kws_cnn.builtinName(), score_milli });
+                snd.triggerBeep();
+                pushMood(.happy);
+                idf.rtos.Task.delayMs(500);
             }
         }
     }
@@ -345,6 +366,7 @@ fn runSession(
     url: *const ParsedUrl,
     frontend: *dsp.AudioFrontEnd,
     detector: *kws.WakeDetector,
+    cnn_det: *kws_cnn.CnnWakeDetector,
     rx_buf: []u8,
     pcm_in: []i16,
     ref_in: []i16,
@@ -433,12 +455,13 @@ fn runSession(
     var msg_len: usize = 0;
     var msg_opcode: c_int = 0;
 
-    // 若已录制自定义唤醒词，默认离线待机（不传音频省流量）；喊出唤醒词或按 BOOT 键后唤醒进入对话
-    var awake = (config.wakeTemplateCount() == 0);
+    // 若已录制自定义唤醒词或内置了 MiniBot 权重，默认离线待机（不传音频省流量）；喊出唤醒词或按 BOOT 键后唤醒进入对话
+    var awake = !hasAnyWakeWord();
     var awake_idle_frames: u32 = 0;
     var wake_in_speech = false;
     var wake_sil: u32 = 0;
     detector.resetUtterance();
+    cnn_det.reset();
 
     while (true) {
         if (@atomicLoad(bool, &g_reconnect_req, .acquire) or wifi.getState() != .connected or getEnrollStep() >= 0) {
@@ -495,42 +518,54 @@ fn runSession(
         const fe = frontend.process(samples, ref_samples);
         const ptt = @atomicRmw(bool, &g_ptt_toggle, .Xchg, false, .acq_rel);
 
-        // 离线唤醒词门控：录过唤醒词且当前处于待机态时，本地匹配，不上传任何音频
-        if (!awake and config.wakeTemplateCount() > 0) {
+        // 离线唤醒词门控：存在自定义词或内置 MiniBot 权重且处于待机态时，本地匹配，不上传任何音频
+        if (!awake and hasAnyWakeWord()) {
             if (ptt) {
                 awake = true;
                 awake_idle_frames = 0;
                 snd.triggerBeep();
                 pushMood(.listening);
                 log.info("按键唤醒进入对话", .{});
-            } else if (fe.speech) {
-                if (!wake_in_speech) {
-                    wake_in_speech = true;
-                    detector.resetUtterance();
-                }
-                wake_sil = 0;
-                detector.feedSpeechPcm(samples);
-            } else if (wake_in_speech) {
-                wake_sil += 1;
-                if (wake_sil >= 6 or detector.frame_count >= kws.max_frames) {
-                    wake_in_speech = false;
-                    const m = detector.matchTemplates(&config.wake_templates, 0.36);
-                    detector.resetUtterance();
-                    if (m.matched) {
-                        awake = true;
-                        awake_idle_frames = 0;
-                        snd.triggerBeep();
-                        pushMood(.listening);
-                        const dist_milli: u32 = @intFromFloat(@max(0.0, m.best_dist * 1000.0));
-                        log.info("离线唤醒词命中 (dist={d}/1000)，进入语音对话！", .{dist_milli});
+            } else if (config.wakeTemplateCount() > 0) {
+                if (fe.speech) {
+                    if (!wake_in_speech) {
+                        wake_in_speech = true;
+                        detector.resetUtterance();
                     }
+                    wake_sil = 0;
+                    detector.feedSpeechPcm(samples);
+                } else if (wake_in_speech) {
+                    wake_sil += 1;
+                    if (wake_sil >= 6 or detector.frame_count >= kws.max_frames) {
+                        wake_in_speech = false;
+                        const m = detector.matchTemplates(&config.wake_templates, 0.36);
+                        detector.resetUtterance();
+                        if (m.matched) {
+                            awake = true;
+                            awake_idle_frames = 0;
+                            snd.triggerBeep();
+                            pushMood(.listening);
+                            const dist_milli: u32 = @intFromFloat(@max(0.0, m.best_dist * 1000.0));
+                            log.info("离线唤醒词命中 (dist={d}/1000)，进入语音对话！", .{dist_milli});
+                        }
+                    }
+                }
+            } else if (kws_cnn.isBuiltinReady()) {
+                const c = cnn_det.feedPcm(&detector.fe, samples);
+                if (c.triggered) {
+                    awake = true;
+                    awake_idle_frames = 0;
+                    snd.triggerBeep();
+                    pushMood(.listening);
+                    const score_milli: u32 = @intFromFloat(@max(0.0, c.score * 1000.0));
+                    log.info("内置唤醒词 {s} 命中 (score={d}/1000)，进入语音对话！", .{ kws_cnn.builtinName(), score_milli });
                 }
             }
             continue;
         }
 
         // 唤醒状态下若超过 ~20 秒无对话活动，自动回离线待机省流量
-        if (config.wakeTemplateCount() > 0) {
+        if (hasAnyWakeWord()) {
             if (fe.speech or speaking or listening) {
                 awake_idle_frames = 0;
             } else {
