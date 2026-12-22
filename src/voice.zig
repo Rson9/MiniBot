@@ -14,6 +14,7 @@ const audio = @import("audio.zig");
 const dsp = @import("dsp.zig");
 const kws = @import("kws.zig");
 const kws_cnn = @import("kws_cnn.zig");
+const opus = @import("opus.zig");
 const pet_face = @import("pet_face.zig");
 const ir = @import("ir.zig");
 
@@ -191,6 +192,14 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     const cnn_det = alloc.create(kws_cnn.CnnWakeDetector) catch return;
     defer alloc.destroy(cnn_det);
     cnn_det.* = .{};
+    var opus_enc = opus.Encoder.init(alloc) catch return;
+    defer opus_enc.deinit();
+    var opus_dec = opus.Decoder.init(alloc) catch return;
+    defer opus_dec.deinit();
+    const opus_acc = alloc.alloc(i16, opus.frame_samples_60ms) catch return;
+    defer alloc.free(opus_acc);
+    const opus_tx = alloc.alloc(u8, 512) catch return;
+    defer alloc.free(opus_tx);
 
     while (true) {
         @atomicStore(bool, &g_connected, false, .release);
@@ -219,7 +228,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
         const proto = config.settings.server_proto;
         log.info("正在连接语音服务 ({s}): {s}", .{ @tagName(proto), config.settings.serverUrl() });
 
-        runSession(proto, &url, frontend, detector, cnn_det, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
+        runSession(proto, &url, frontend, detector, cnn_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
 
         @atomicStore(bool, &g_connected, false, .release);
         pushMood(.idle);
@@ -369,6 +378,10 @@ fn runSession(
     frontend: *dsp.AudioFrontEnd,
     detector: *kws.WakeDetector,
     cnn_det: *kws_cnn.CnnWakeDetector,
+    opus_enc: *opus.Encoder,
+    opus_dec: *opus.Decoder,
+    opus_acc: []i16,
+    opus_tx: []u8,
     rx_buf: []u8,
     pcm_in: []i16,
     ref_in: []i16,
@@ -441,7 +454,7 @@ fn runSession(
     // 建连握手
     switch (proto) {
         .xiaozhi => {
-            const hello = "{\"type\":\"hello\",\"version\":1,\"transport\":\"websocket\",\"audio_params\":{\"format\":\"pcm\",\"sample_rate\":16000,\"channels\":1,\"frame_duration\":60}}";
+            const hello = "{\"type\":\"hello\",\"version\":1,\"transport\":\"websocket\",\"audio_params\":{\"format\":\"opus\",\"sample_rate\":16000,\"channels\":1,\"frame_duration\":60}}";
             if (!wsSendText(ws, hello)) return;
         },
         .realtime => {
@@ -463,6 +476,7 @@ fn runSession(
     var awake_idle_frames: u32 = 0;
     var wake_in_speech = false;
     var wake_sil: u32 = 0;
+    var opus_acc_fill: usize = 0;
     detector.resetUtterance();
     cnn_det.reset();
 
@@ -488,8 +502,10 @@ fn runSession(
                     if (msg_opcode == WS_OPCODE_PING) {
                         _ = esp_transport_ws_send_raw(ws, WS_OPCODE_PONG | WS_OPCODE_FIN, rx_buf.ptr, @intCast(msg_len), 1000);
                     } else if (msg_opcode == WS_OPCODE_BINARY) {
-                        // 小智协议下行二进制 PCM16 音频直接播放
-                        playRawPcmBytes(rx_buf[0..msg_len]);
+                        // 小智协议下行二进制 Opus 帧（自动适配 16k/24k/48k）解码为 16kHz PCM16 播放
+                        if (opus_dec.decode(rx_buf[0..msg_len], pcm_out)) |decoded| {
+                            playRawPcmBytes(std.mem.sliceAsBytes(decoded));
+                        }
                     } else if (msg_opcode == WS_OPCODE_TEXT) {
                         switch (proto) {
                             .xiaozhi => handleXiaozhiJson(
@@ -604,13 +620,15 @@ fn runSession(
                         .{session_id[0..session_id_len]},
                     ) catch continue;
                     if (!wsSendText(ws, start_msg)) return;
-                    if (!wsSendBinary(ws, std.mem.sliceAsBytes(samples))) return;
+                    opus_acc_fill = 0;
+                    if (!sendXiaozhiOpus(ws, opus_enc, opus_acc, &opus_acc_fill, opus_tx, samples)) return;
                     continue;
                 }
 
                 if (!listening and !speaking and (ptt or fe.speech)) {
                     listening = true;
                     silence_frames = 0;
+                    opus_acc_fill = 0;
                     pushMood(.listening);
                     const msg = std.fmt.bufPrint(
                         tx_buf,
@@ -618,9 +636,9 @@ fn runSession(
                         .{session_id[0..session_id_len]},
                     ) catch continue;
                     if (!wsSendText(ws, msg)) return;
-                    if (!wsSendBinary(ws, std.mem.sliceAsBytes(samples))) return;
+                    if (!sendXiaozhiOpus(ws, opus_enc, opus_acc, &opus_acc_fill, opus_tx, samples)) return;
                 } else if (listening) {
-                    if (!wsSendBinary(ws, std.mem.sliceAsBytes(samples))) return;
+                    if (!sendXiaozhiOpus(ws, opus_enc, opus_acc, &opus_acc_fill, opus_tx, samples)) return;
 
                     if (!fe.speech) {
                         silence_frames += 1;
@@ -629,6 +647,7 @@ fn runSession(
                     }
                     if (ptt or silence_frames >= 16) {
                         listening = false;
+                        opus_acc_fill = 0;
                         pushMood(.thinking);
                         const msg = std.fmt.bufPrint(
                             tx_buf,
@@ -800,6 +819,33 @@ fn wsSendText(ws: TransportHandle, data: []const u8) bool {
 
 fn wsSendBinary(ws: TransportHandle, data: []const u8) bool {
     return esp_transport_ws_send_raw(ws, WS_OPCODE_BINARY | WS_OPCODE_FIN, data.ptr, @intCast(data.len), 2000) >= 0;
+}
+
+/// 累积满标准 60ms (960 样本) 后编码为单帧 Opus 二进制包发送，兼容所有小智/EchoMe 服务端
+fn sendXiaozhiOpus(
+    ws: TransportHandle,
+    enc: *opus.Encoder,
+    acc: []i16,
+    acc_fill: *usize,
+    out_buf: []u8,
+    samples: []const i16,
+) bool {
+    var idx: usize = 0;
+    while (idx < samples.len) {
+        const need = acc.len - acc_fill.*;
+        const take = @min(need, samples.len - idx);
+        @memcpy(acc[acc_fill.* .. acc_fill.* + take], samples[idx .. idx + take]);
+        acc_fill.* += take;
+        idx += take;
+
+        if (acc_fill.* == acc.len) {
+            acc_fill.* = 0;
+            if (enc.encode(acc, out_buf)) |pkt| {
+                if (!wsSendBinary(ws, pkt)) return false;
+            }
+        }
+    }
+    return true;
 }
 
 fn mapEmotion(emo: []const u8) ?pet_face.Mood {
