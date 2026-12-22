@@ -10,6 +10,7 @@ const os = @import("os.zig");
 const gpio = @import("hal/gpio.zig");
 const st7789 = @import("drivers/st7789.zig");
 const pet_face = @import("ui/pet_face.zig");
+const pin_overlay = @import("ui/pin_overlay.zig");
 const ir = @import("drivers/ir.zig");
 const audio = @import("drivers/audio.zig");
 const kv = @import("storage/kv.zig");
@@ -252,6 +253,7 @@ fn run() !void {
                 ble_prov_close_countdown = 0;
                 ble.enterProvisioning();
                 face.mood = .listening;
+                snd.triggerBeep();
             }
         } else {
             if (was_boot and !boot_long_triggered and boot_hold_frames >= 1) {
@@ -282,6 +284,9 @@ fn run() !void {
 
         web.setCurrentMood(face.mood);
         face.render(fb);
+        if (ble.isProvisioning()) {
+            pin_overlay.drawPinBanner(fb, config.settings.webPin());
+        }
         screen.flush(fb);
 
         os.sleepMs(33);
