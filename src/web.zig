@@ -1,4 +1,4 @@
-//! 纯 Zig 全功能内嵌 Web 管理控制台 + Captive Portal 配网弹窗服务器
+//! 纯 Zig 全功能内嵌 Web 管理控制台 (HTTP :80，配合 http://minibot.local/ mDNS 访问)
 //!
 //! 管理范围:
 //!   1. Wi-Fi 配网 / 热点开关 / 蓝牙广播开关
@@ -23,7 +23,6 @@ const log = std.log.scoped(.web);
 
 const AF_INET: c_int = 2;
 const SOCK_STREAM: c_int = 1;
-const SOCK_DGRAM: c_int = 2;
 const SOL_SOCKET: c_int = 0xfff;
 const SO_REUSEADDR: c_int = 0x0004;
 const SO_SNDTIMEO: c_int = 0x1005;
@@ -49,8 +48,6 @@ extern fn lwip_listen(s: c_int, backlog: c_int) c_int;
 extern fn lwip_accept(s: c_int, addr: ?*SockAddrIn, addrlen: ?*u32) c_int;
 extern fn lwip_recv(s: c_int, mem: [*]u8, len: usize, flags: c_int) isize;
 extern fn lwip_send(s: c_int, data: [*]const u8, size: usize, flags: c_int) isize;
-extern fn lwip_recvfrom(s: c_int, mem: [*]u8, len: usize, flags: c_int, from: ?*SockAddrIn, fromlen: ?*u32) isize;
-extern fn lwip_sendto(s: c_int, data: [*]const u8, size: usize, flags: c_int, to: *const SockAddrIn, tolen: u32) isize;
 extern fn lwip_close(s: c_int) c_int;
 
 inline fn htons(v: u16) u16 {
@@ -80,7 +77,7 @@ pub const IrTestCmd = struct {
     brand: u8,
 };
 
-var current_mood_raw: u8 = @intFromEnum(pet_face.Mood.idle);
+var current_mood_raw: u8 = @backingInt(pet_face.Mood.idle);
 var pending_mood_raw: u8 = 0xFF;
 var pending_brightness_raw: u8 = 0xFF;
 var pending_volume_beep: bool = false;
@@ -120,7 +117,7 @@ pub fn resetReasonName(r: i32) []const u8 {
 }
 
 pub fn setCurrentMood(m: pet_face.Mood) void {
-    @atomicStore(u8, &current_mood_raw, @intFromEnum(m), .release);
+    @atomicStore(u8, &current_mood_raw, @backingInt(m), .release);
 }
 
 pub fn setUptimeSeconds(sec: u32) void {
@@ -205,11 +202,10 @@ pub fn takePendingSysAction() SysAction {
     return std.enums.fromInt(SysAction, raw) orelse .none;
 }
 
-/// 启动内嵌 HTTP 控制台 (端口 80) 与 Captive Portal DNS (端口 53)
+/// 启动内嵌 HTTP 控制台 (端口 80)
 pub fn start() !void {
     _ = try idf.rtos.Task.create(httpServerTask, "zig_http", 16384, null, 4);
-    _ = try idf.rtos.Task.create(dnsServerTask, "zig_dns", 4096, null, 3);
-    log.info("全功能 Web 控制台已启动 (HTTP :80 + Captive DNS :53)", .{});
+    log.info("全功能 Web 控制台已启动 (HTTP :80 -> http://minibot.local/)", .{});
 }
 
 // 静态缓冲区（放 BSS，零任务栈占用）
@@ -313,18 +309,6 @@ fn handleHttpClient(fd: c_int, buf: []u8) void {
             return;
         }
 
-        if (std.mem.eql(u8, path, "/api/ap")) {
-            var v_buf: [8]u8 = undefined;
-            const on = std.mem.eql(u8, extractFormField(body, "on", &v_buf) orelse "0", "1");
-            if (on) {
-                wifi.startProvisioningAp() catch {};
-            } else {
-                wifi.stopProvisioningAp();
-            }
-            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
-            return;
-        }
-
         if (std.mem.eql(u8, path, "/api/ble")) {
             var v_buf: [8]u8 = undefined;
             const on = std.mem.eql(u8, extractFormField(body, "on", &v_buf) orelse "1", "1");
@@ -359,7 +343,7 @@ fn handleHttpClient(fd: c_int, buf: []u8) void {
             var m_buf: [32]u8 = undefined;
             const m_str = extractFormField(body, "mood", &m_buf) orelse "";
             if (parseMood(m_str)) |m| {
-                @atomicStore(u8, &pending_mood_raw, @intFromEnum(m), .release);
+                @atomicStore(u8, &pending_mood_raw, @backingInt(m), .release);
                 sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
             } else {
                 sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false}");
@@ -499,24 +483,19 @@ fn handleHttpClient(fd: c_int, buf: []u8) void {
         }
 
         if (std.mem.eql(u8, path, "/api/reboot")) {
-            @atomicStore(u8, &pending_sys_action, @intFromEnum(SysAction.reboot), .release);
+            @atomicStore(u8, &pending_sys_action, @backingInt(SysAction.reboot), .release);
             sendResponse(fd, "200 OK", "application/json", "{\"ok\":true,\"msg\":\"设备正在重启...\"}");
             return;
         }
 
         if (std.mem.eql(u8, path, "/api/factory_reset")) {
-            @atomicStore(u8, &pending_sys_action, @intFromEnum(SysAction.factory_reset), .release);
+            @atomicStore(u8, &pending_sys_action, @backingInt(SysAction.factory_reset), .release);
             sendResponse(fd, "200 OK", "application/json", "{\"ok\":true,\"msg\":\"正在清空配置并重启...\"}");
             return;
         }
     }
 
-    if (wifi.isApActive()) {
-        const redir = "HTTP/1.1 302 Found\r\nLocation: http://192.168.4.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        sendAll(fd, redir);
-    } else {
-        sendResponse(fd, "404 Not Found", "text/plain", "Not Found");
-    }
+    sendResponse(fd, "404 Not Found", "text/plain", "Not Found");
 }
 
 fn buildStatusJson(out: []u8) []const u8 {
@@ -529,9 +508,8 @@ fn buildStatusJson(out: []u8) []const u8 {
 
     appendFmt(out, &pos, "{{\"wifi\":\"{s}\",\"reset\":\"{s}\",\"ssid\":\"", .{ @tagName(wifi.getState()), resetReasonName(rst_r) });
     appendJsonEscaped(out, &pos, wifi.getCurrentSsid());
-    appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"ap\":{s},\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"realtime_mode\":{d},\"server_url\":\"", .{
+    appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"host\":\"minibot.local\",\"ap\":false,\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"realtime_mode\":{d},\"server_url\":\"", .{
         wifi.getIpStr(),
-        if (wifi.isApActive()) "true" else "false",
         if (ble.isEnabled()) "true" else "false",
         config.settings.brightness,
         config.settings.volume,
@@ -539,8 +517,8 @@ fn buildStatusJson(out: []u8) []const u8 {
         heap_kb,
         up_s,
         learn_slot,
-        @intFromEnum(config.settings.server_proto),
-        @intFromEnum(config.settings.realtime_mode),
+        @backingInt(config.settings.server_proto),
+        @backingInt(config.settings.realtime_mode),
     });
     appendJsonEscaped(out, &pos, config.settings.serverUrl());
     appendFmt(out, &pos, "\",\"server_has_token\":{s},\"voice_connected\":{s},\"wake_count\":{d},\"wake_enrolling\":{d},\"wake_builtin\":{s},\"ir_slots\":[", .{
@@ -619,45 +597,6 @@ fn sendAll(fd: c_int, data: []const u8) void {
         const n = lwip_send(fd, data.ptr + sent, chunk, 0);
         if (n <= 0) break;
         sent += @intCast(n);
-    }
-}
-
-// ======================== Captive Portal DNS 服务器 (UDP :53) ========================
-
-fn dnsServerTask(_: ?*anyopaque) callconv(.c) void {
-    const sock = lwip_socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) return;
-
-    var addr = SockAddrIn{ .sin_port = htons(53), .sin_addr = 0 };
-    if (lwip_bind(sock, &addr, @sizeOf(SockAddrIn)) < 0) {
-        _ = lwip_close(sock);
-        return;
-    }
-
-    var pkt: [256]u8 = undefined;
-    var from: SockAddrIn = .{};
-    while (true) {
-        var from_len: u32 = @sizeOf(SockAddrIn);
-        const n = lwip_recvfrom(sock, &pkt, pkt.len - 16, 0, &from, &from_len);
-        if (n < 12 or !wifi.isApActive()) continue;
-        const len: usize = @intCast(n);
-
-        pkt[2] = 0x81;
-        pkt[3] = 0x80;
-        pkt[6] = 0x00;
-        pkt[7] = 0x01;
-        pkt[8] = 0x00;
-        pkt[9] = 0x00;
-        pkt[10] = 0x00;
-        pkt[11] = 0x00;
-
-        const ans = [_]u8{
-            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01,
-            0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
-            192,  168,  4,    1,
-        };
-        @memcpy(pkt[len .. len + ans.len], &ans);
-        _ = lwip_sendto(sock, &pkt, len + ans.len, 0, &from, from_len);
     }
 }
 

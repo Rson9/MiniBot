@@ -285,7 +285,7 @@ details[open] summary{margin-bottom:12px;color:var(--text)}
       <div class="pet-screen"><div class="pet-eye"></div><div class="pet-eye"></div></div>
       <div class="dev-info">
         <div class="dev-name" id="v_ssid">未连接</div>
-        <div class="dev-ip" id="v_ip">192.168.4.1</div>
+        <div class="dev-ip" id="v_ip">minibot.local</div>
         <div class="dev-tags">
           <span class="dev-tag" id="v_mem">-</span>
           <span class="dev-tag" id="v_up">-</span>
@@ -490,7 +490,6 @@ async function post(url, obj){
 function mockPost(url, o){
   if(url==='/api/display'){ mockState.brightness=+o.brightness; mockState.volume=+o.volume; return {ok:true}; }
   if(url==='/api/ble'){ mockState.ble = o.on==='1'; return {ok:true}; }
-  if(url==='/api/ap'){ mockState.ap = o.on==='1'; return {ok:true}; }
   if(url==='/api/wifi'){ mockState.ssid=o.ssid; mockState.wifi='connected'; return {ok:true,msg:'已连接 '+o.ssid}; }
   if(url==='/api/server'){ mockState.server_proto=+o.proto; if(o.rt_mode!==undefined) mockState.realtime_mode=+o.rt_mode; mockState.server_url=o.url; if(o.token) mockState.server_has_token=true; return {ok:true}; }
   if(url==='/api/ir/device/add'){
@@ -648,9 +647,9 @@ async function refresh(){
     cur = d;
     const ok = d.wifi === 'connected';
     st_dot.className = 'dot' + (ok ? '' : ' warn');
-    st_short.textContent = ok ? '在线' : (d.ap ? '配网中' : d.wifi);
+    st_short.textContent = ok ? '在线' : (d.ble ? '蓝牙配网' : d.wifi);
     v_ssid.textContent = d.ssid || '未连接';
-    v_ip.textContent = d.ip || (d.ap ? '192.168.4.1' : '-');
+    v_ip.textContent = d.ip ? (d.host ? d.host + ' · ' + d.ip : d.ip) : (d.host || '-');
     v_mem.textContent = d.heap_kb + ' KB';
     v_up.textContent = fmtUp(d.uptime_s||0);
 

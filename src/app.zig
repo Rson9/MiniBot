@@ -15,6 +15,7 @@ const config = @import("config.zig");
 const wifi = @import("wifi.zig");
 const ble = @import("ble.zig");
 const web = @import("web.zig");
+const mdns = @import("mdns.zig");
 const voice = @import("voice.zig");
 
 comptime {
@@ -68,18 +69,21 @@ fn run() !void {
     const ir_dev = ir.IrTransceiver.init();
     log.info("红外裸机 RMT 就绪 (TX=GPIO{d}, RX=GPIO{d})", .{ board.ir.pin_tx, board.ir.pin_rx });
 
-    // 6. 连接 Wi-Fi (优先 NVS -> 回退 board.zig -> 无配置自动开热点 MiniBot-Setup)
+    // 6. 连接 Wi-Fi (优先 NVS -> 回退 board.zig -> 无配置时保持待 BLE 配网态)
     wifi.initAndConnect() catch |err| {
         log.warn("Wi-Fi 初始化失败: {s}", .{@errorName(err)});
     };
 
-    // 7. 启动纯 Zig 全功能内嵌 Web 控制台 (HTTP :80 + Captive Portal DNS :53)
+    // 7. 启动纯 Zig 局域网 Web 控制台 (HTTP :80) 与 mDNS 响应器 (http://minibot.local/)
     web.start() catch |err| {
         log.warn("Web 控制台启动失败: {s}", .{@errorName(err)});
     };
+    mdns.start() catch |err| {
+        log.warn("mDNS 启动失败: {s}", .{@errorName(err)});
+    };
 
-    // 8. 启动蓝牙 BLE (NimBLE)：未配网时自动开启商业级双模配网（BLE 快扫 + SoftAP 兜底）；已配网时按配置按需启动
-    if (wifi.isApActive()) {
+    // 8. 启动蓝牙 BLE (NimBLE)：未配网时自动开启商业级纯 BLE 配网；已配网时按配置按需启动
+    if (wifi.getState() == .unconfigured) {
         ble.enterProvisioning();
     } else {
         ble.init(config.settings.ble_enabled) catch |err| {
@@ -103,7 +107,7 @@ fn run() !void {
     var boot_hold_frames: u32 = 0;
     var boot_long_triggered = false;
     var was_touch = touch_pin.read();
-    var ap_close_countdown: u32 = 0;
+    var ble_prov_close_countdown: u32 = 0;
     var basic_save_countdown: u32 = 0;
 
     // 红外学习状态机 (10 秒窗口)
@@ -229,28 +233,27 @@ fn run() !void {
             },
         }
 
-        // 刚连上家庭 Wi-Fi：切开心表情、实时经由 BLE 推送局域网 IP，5 秒后自动关闭配网热点与配网蓝牙
+        // 刚连上家庭 Wi-Fi：切开心表情、广播 mDNS (minibot.local) 并经由 BLE 实时推送局域网 IP，5 秒后自动退出 BLE 配网
         if (wifi.takeJustConnected()) {
             face.mood = .happy;
+            mdns.announce();
             ble.notifyStatus();
-            if (wifi.isApActive() or ble.isProvisioning()) ap_close_countdown = 150;
+            if (ble.isProvisioning()) ble_prov_close_countdown = 150;
         }
-        if (ap_close_countdown > 0) {
-            ap_close_countdown -= 1;
-            if (ap_close_countdown == 0) {
-                wifi.stopProvisioningAp();
+        if (ble_prov_close_countdown > 0) {
+            ble_prov_close_countdown -= 1;
+            if (ble_prov_close_countdown == 0) {
                 ble.exitProvisioning(config.settings.ble_enabled);
             }
         }
 
-        // BOOT 键保留兜底：长按 3 秒同时呼出 BLE 配网 + SoftAP 热点，短按切表情/唤醒
+        // BOOT 键：长按 3 秒进入商业级 BLE 配网模式，短按唤醒/切表情
         const boot_now = !boot_btn.read();
         if (boot_now) {
             boot_hold_frames += 1;
             if (boot_hold_frames == 90 and !boot_long_triggered) {
                 boot_long_triggered = true;
-                ap_close_countdown = 0;
-                wifi.startProvisioningAp() catch {};
+                ble_prov_close_countdown = 0;
                 ble.enterProvisioning();
                 face.mood = .listening;
             }

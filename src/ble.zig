@@ -341,13 +341,12 @@ fn formatStatusJson(out: []u8) []const u8 {
 
     return std.fmt.bufPrint(
         out,
-        "{{\"state\":\"{s}\",\"ip\":\"{s}\",\"ssid\":\"{s}\",\"mac\":\"{s}\",\"ap\":{s},\"proto\":{d},\"mode\":{d}}}",
+        "{{\"state\":\"{s}\",\"ip\":\"{s}\",\"host\":\"minibot.local\",\"ssid\":\"{s}\",\"mac\":\"{s}\",\"proto\":{d},\"mode\":{d}}}",
         .{
             st_name,
             ip,
             ssid,
             mac_slice,
-            if (wifi.isApActive()) "true" else "false",
             @backingInt(config.settings.server_proto),
             @backingInt(config.settings.realtime_mode),
         },

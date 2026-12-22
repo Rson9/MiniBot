@@ -1,6 +1,6 @@
-//! Wi-Fi Station + SoftAP 配网模块
-//! - 优先从 NVS 读取已保存 Wi-Fi；无配置或长按 BOOT 3 秒时自动开启热点 "MiniBot-Setup" (192.168.4.1)
-//! - 连上家里 Wi-Fi 并拿到 IP 后，自动关闭配网热点省电，同时可通过局域网 IP 访问 Web 控制台
+//! Wi-Fi Station 联网模块 (配合商业级 BLE 蓝牙配网使用)
+//! - 优先从 NVS 读取已保存 Wi-Fi；无配置时进入待配网态，由 BLE 配网写入凭据后自动联网
+//! - 连上家里 Wi-Fi 后可通过 http://minibot.local/ 或局域网 IP 访问 Web 控制台
 
 const std = @import("std");
 const idf = @import("esp_idf");
@@ -10,7 +10,6 @@ const board = @import("board.zig");
 const log = std.log.scoped(.wifi);
 
 const nvs_namespace = "wifi_cfg";
-pub const ap_ssid = "MiniBot-Setup";
 
 pub const State = enum(u8) {
     unconfigured,
@@ -20,10 +19,10 @@ pub const State = enum(u8) {
 };
 
 var wifi_initialized: bool = false;
-var ap_active: bool = false;
 var state: State = .unconfigured;
 var ip_buf: [16]u8 = @splat(0);
 var ip_len: usize = 0;
+var ip_bytes: [4]u8 = @splat(0);
 var cur_ssid_buf: [33]u8 = @splat(0);
 var cur_ssid_len: usize = 0;
 var just_connected_flag: bool = false;
@@ -36,16 +35,17 @@ pub fn isConnected() bool {
     return getState() == .connected;
 }
 
-pub fn isApActive() bool {
-    return @atomicLoad(bool, &ap_active, .acquire);
-}
-
 pub fn getCurrentSsid() []const u8 {
     return cur_ssid_buf[0..cur_ssid_len];
 }
 
 pub fn getIpStr() []const u8 {
     return ip_buf[0..ip_len];
+}
+
+pub fn getIpBytes() ?[4]u8 {
+    if (!isConnected()) return null;
+    return ip_bytes;
 }
 
 /// 主循环可轮询此标志，用于在刚连上 Wi-Fi 时触发一次开心表情
@@ -59,11 +59,11 @@ pub fn formatStatus(out: []u8) []const u8 {
         .connected => std.fmt.bufPrint(out, "CONNECTED:{s}", .{ip_buf[0..ip_len]}) catch "CONNECTED",
         .connecting => std.fmt.bufPrint(out, "CONNECTING:{s}", .{cur_ssid_buf[0..cur_ssid_len]}) catch "CONNECTING",
         .disconnected => std.fmt.bufPrint(out, "DISCONNECTED:{s}", .{cur_ssid_buf[0..cur_ssid_len]}) catch "DISCONNECTED",
-        .unconfigured => std.fmt.bufPrint(out, "AP_SETUP:192.168.4.1", .{}) catch "AP_SETUP",
+        .unconfigured => std.fmt.bufPrint(out, "UNCONFIGURED", .{}) catch "UNCONFIGURED",
     };
 }
 
-/// 初始化 Wi-Fi：优先读取 NVS -> 回退 board.zig -> 都为空则自动开启配网热点 MiniBot-Setup
+/// 初始化 Wi-Fi：优先读取 NVS -> 回退 board.zig -> 都为空则进入待 BLE 配网状态
 pub fn initAndConnect() !void {
     try ensureWifiDriverInit();
 
@@ -83,40 +83,7 @@ pub fn initAndConnect() !void {
     }
 
     @atomicStore(State, &state, .unconfigured, .release);
-    try startProvisioningAp();
-}
-
-/// 开启 SoftAP 配网热点 "MiniBot-Setup" (192.168.4.1)
-pub fn startProvisioningAp() !void {
-    try ensureWifiDriverInit();
-
-    var ap_cfg: sys.wifi_config_t = std.mem.zeroes(sys.wifi_config_t);
-    @memcpy(ap_cfg.ap.ssid[0..ap_ssid.len], ap_ssid);
-    ap_cfg.ap.ssid_len = ap_ssid.len;
-    ap_cfg.ap.channel = 1;
-    ap_cfg.ap.max_connection = 4;
-    ap_cfg.ap.authmode = sys.WIFI_AUTH_OPEN;
-    ap_cfg.ap.beacon_interval = 100;
-    ap_cfg.ap.csa_count = 3;
-    ap_cfg.ap.dtim_period = 1;
-    ap_cfg.ap.pmf_cfg.capable = false;
-    ap_cfg.ap.pmf_cfg.required = false;
-
-    _ = sys.esp_wifi_stop();
-    try idf.err.espCheckError(sys.esp_wifi_set_mode(sys.WIFI_MODE_AP));
-    try idf.err.espCheckError(sys.esp_wifi_set_config(sys.WIFI_IF_AP, &ap_cfg));
-    try idf.err.espCheckError(sys.esp_wifi_start());
-    _ = sys.esp_wifi_set_ps(sys.WIFI_PS_NONE);
-    @atomicStore(bool, &ap_active, true, .release);
-    log.info("已进入配网模式！请用手机连接 Wi-Fi 热点 \"{s}\" (http://192.168.4.1)", .{ap_ssid});
-}
-
-/// 关闭配网热点，切回纯 Station 省电模式
-pub fn stopProvisioningAp() void {
-    if (!isApActive()) return;
-    _ = sys.esp_wifi_set_mode(sys.WIFI_MODE_STA);
-    @atomicStore(bool, &ap_active, false, .release);
-    log.info("已连上家庭 Wi-Fi，自动关闭配网热点", .{});
+    log.info("未配置 Wi-Fi，等待通过 BLE 蓝牙配网 (MiniBot)", .{});
 }
 
 /// 供 Web 控制台 / BLE 配网调用：持久化写入 NVS 并立即连接新 Wi-Fi
@@ -155,9 +122,6 @@ const RawApRecord = extern struct {
 /// 阻塞扫描附近 2.4GHz Wi-Fi（自动按信号强弱去重，最多填充 out.len 条）
 pub fn scanNearby(out: []ScannedAp) !usize {
     try ensureWifiDriverInit();
-    if (isApActive()) {
-        _ = sys.esp_wifi_set_mode(sys.WIFI_MODE_APSTA);
-    }
 
     const rc = sys.esp_wifi_scan_start(null, true);
     if (rc != sys.ESP_OK) return error.WifiScanFailed;
@@ -207,7 +171,6 @@ fn ensureWifiDriverInit() !void {
         try idf.err.espCheckError(loop_err);
     }
     _ = sys.esp_netif_create_default_wifi_sta();
-    _ = sys.esp_netif_create_default_wifi_ap();
 
     var init_cfg = sys.wifi_init_config_t{
         .osi_funcs = &sys.g_wifi_osi_funcs,
@@ -252,9 +215,6 @@ fn ensureWifiDriverInit() !void {
 }
 
 fn connectWith(ssid: []const u8, password: []const u8) !void {
-    if (isApActive()) {
-        _ = sys.esp_wifi_set_mode(sys.WIFI_MODE_APSTA);
-    }
     _ = sys.esp_wifi_disconnect();
 
     var sta_cfg: sys.wifi_config_t = std.mem.zeroes(sys.wifi_config_t);
@@ -274,14 +234,6 @@ fn connectWith(ssid: []const u8, password: []const u8) !void {
 }
 
 fn wifiEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, _: ?*anyopaque) callconv(.c) void {
-    if (event_id == sys.WIFI_EVENT_AP_STACONNECTED) {
-        log.info("有设备连入热点 MiniBot-Setup", .{});
-        return;
-    }
-    if (event_id == sys.WIFI_EVENT_AP_STADISCONNECTED) {
-        log.info("有设备断开热点 MiniBot-Setup", .{});
-        return;
-    }
     if (event_id == sys.WIFI_EVENT_STA_DISCONNECTED) {
         if (getState() != .unconfigured) {
             @atomicStore(State, &state, .disconnected, .release);
@@ -293,19 +245,6 @@ fn wifiEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, _: ?
 }
 
 fn ipEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, event_data: ?*anyopaque) callconv(.c) void {
-    if (event_id == sys.IP_EVENT_AP_STAIPASSIGNED) {
-        if (event_data) |ptr| {
-            const ev: *const sys.ip_event_ap_staipassigned_t = @ptrCast(@alignCast(ptr));
-            const raw = ev.ip.addr;
-            log.info("热点已分配 IP 给客户端: {d}.{d}.{d}.{d}", .{
-                @as(u8, @truncate(raw)),
-                @as(u8, @truncate(raw >> 8)),
-                @as(u8, @truncate(raw >> 16)),
-                @as(u8, @truncate(raw >> 24)),
-            });
-        }
-        return;
-    }
     if (event_id == sys.IP_EVENT_STA_GOT_IP) {
         if (event_data) |ptr| {
             const ev: *const sys.ip_event_got_ip_t = @ptrCast(@alignCast(ptr));
@@ -314,11 +253,12 @@ fn ipEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, event_
             const b1: u8 = @truncate(raw >> 8);
             const b2: u8 = @truncate(raw >> 16);
             const b3: u8 = @truncate(raw >> 24);
+            ip_bytes = .{ b0, b1, b2, b3 };
             const formatted = std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{ b0, b1, b2, b3 }) catch "";
             ip_len = formatted.len;
             @atomicStore(State, &state, .connected, .release);
             @atomicStore(bool, &just_connected_flag, true, .release);
-            log.info("Wi-Fi 已联网！Web 控制台: http://{s}/", .{formatted});
+            log.info("Wi-Fi 已联网！Web 控制台: http://minibot.local/ (http://{s}/)", .{formatted});
         }
     }
 }

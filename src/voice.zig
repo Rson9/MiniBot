@@ -10,6 +10,7 @@ const idf = @import("esp_idf");
 const sys = idf.sys;
 const config = @import("config.zig");
 const wifi = @import("wifi.zig");
+const ble = @import("ble.zig");
 const audio = @import("audio.zig");
 const dsp = @import("dsp.zig");
 const kws = @import("kws.zig");
@@ -234,10 +235,9 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
             continue;
         }
 
-        // 2. 配网热点模式下暂停离线唤醒监听（避免播提示音拉低供电/干扰手机连热点）；
-        //    非配网且未配置服务端时，本地运行离线唤醒自测
+        // 2. BLE 配网模式下暂停离线唤醒监听；非配网且未配置服务端时，本地运行离线唤醒自测
         if (wifi.getState() != .connected or config.settings.serverUrl().len == 0) {
-            if (!wifi.isApActive() and hasAnyWakeWord()) {
+            if (!ble.isProvisioning() and hasAnyWakeWord()) {
                 runOfflineWakeMonitor(frontend, detector, cnn_det, pcm_in, ref_in);
             } else {
                 idf.rtos.Task.delayMs(200);
@@ -351,7 +351,7 @@ fn runOfflineWakeMonitor(
     var in_speech = false;
     var silence_cnt: u32 = 0;
 
-    while (getEnrollStep() < 0 and !wifi.isApActive() and hasAnyWakeWord()) {
+    while (getEnrollStep() < 0 and !ble.isProvisioning() and hasAnyWakeWord()) {
         if (wifi.getState() == .connected and config.settings.serverUrl().len > 0) return;
 
         const n = snd.readMicPcm16Timeout(pcm_in, 40) catch 0;
