@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
         .abi = .none,
     });
 
-    // 构建精简的 esp_idf Zig 绑定模块 (GPIO / SPI / RMT 已改为自研纯 Zig 裸机 HAL)
+    // 构建精简的 esp_idf Zig 绑定模块 (GPIO / SPI / RMT / I2S 已改为自研纯 Zig 裸机 HAL)
     const sys_mod = b.createModule(.{
         .root_source_file = b.path("imports/idf-sys.zig"),
     });
@@ -45,13 +45,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "error", .module = err_mod },
         },
     });
-    const i2s_mod = b.createModule(.{
-        .root_source_file = b.path("imports/i2s.zig"),
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "error", .module = err_mod },
-        },
-    });
 
     const esp_idf_mod = b.createModule(.{
         .root_source_file = b.path("src/esp_idf.zig"),
@@ -62,7 +55,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "heap", .module = heap_mod },
             .{ .name = "panic", .module = panic_mod },
             .{ .name = "rtos", .module = rtos_mod },
-            .{ .name = "i2s", .module = i2s_mod },
         },
     });
 
@@ -97,11 +89,15 @@ pub fn build(b: *std.Build) void {
     // 3. 用 esptool 生成 ESP32-S3 固件 minibot.bin
     const bin_cmd = b.addSystemCommand(&.{
         "esptool",
-        "--chip",       "esp32s3",
+        "--chip",
+        "esp32s3",
         "elf2image",
-        "--flash-mode", "dio",
-        "--flash-freq", "80m",
-        "--flash-size", "16MB",
+        "--flash-mode",
+        "dio",
+        "--flash-freq",
+        "80m",
+        "--flash-size",
+        "16MB",
         "-o",
     });
     const bin_file = bin_cmd.addOutputFileArg("minibot.bin");
@@ -116,21 +112,30 @@ pub fn build(b: *std.Build) void {
     const port = b.option([]const u8, "port", "串口设备路径，如 /dev/cu.usbmodem1101");
     const flash_cmd = b.addSystemCommand(&.{
         "esptool",
-        "--chip",   "esp32s3",
-        "-b",       "460800",
-        "--before", "default-reset",
-        "--after",  "hard-reset",
+        "--chip",
+        "esp32s3",
+        "-b",
+        "460800",
+        "--before",
+        "default-reset",
+        "--after",
+        "hard-reset",
     });
     if (port) |p| {
         flash_cmd.addArgs(&.{ "-p", p });
     }
     flash_cmd.addArgs(&.{
         "write-flash",
-        "--flash-mode", "dio",
-        "--flash-freq", "80m",
-        "--flash-size", "16MB",
-        "0x0",          "libs/esp32s3/boot/bootloader.bin",
-        "0x8000",       "libs/esp32s3/boot/partition-table.bin",
+        "--flash-mode",
+        "dio",
+        "--flash-freq",
+        "80m",
+        "--flash-size",
+        "16MB",
+        "0x0",
+        "libs/esp32s3/boot/bootloader.bin",
+        "0x8000",
+        "libs/esp32s3/boot/partition-table.bin",
         "0x10000",
     });
     flash_cmd.addFileArg(bin_file);

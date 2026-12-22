@@ -1,67 +1,14 @@
-//! Zig I2S 双通道音频驱动 + PSRAM 抖动缓冲流式播放器 (ESP32-S3, SOC_I2S_HW_VERSION_2)
-//! - 麦克风：ICS-43434 / INMP441 (I2S_NUM_0, RX, 16kHz 32-bit -> 16-bit PCM)
-//! - 喇叭功放：MAX98357A (I2S_NUM_1, TX, 16kHz 16-bit Mono PCM, 硬件 auto_clear 防复读)
-//! - 8 秒 PSRAM 无锁抖动环形缓冲：网络收包零阻塞写入，独立播放线程平滑喂给 I2S DMA
+//! 纯 Zig 裸机 I2S 双通道音频驱动 + PSRAM 抖动缓冲流式播放器 (ESP32-S3)
+//! - 麦克风：ICS-43434 / INMP441 (I2S0 RX + GDMA IN CH0, 16kHz 32-bit -> 16-bit PCM)
+//! - 喇叭功放：MAX98357A (I2S1 TX + GDMA OUT CH0, 16kHz 16-bit Mono PCM, 自动清零防复读)
+//! - 2MB PSRAM 无锁抖动环形缓冲：网络收包零阻塞写入，独立播放线程平滑喂给 GDMA
 
 const std = @import("std");
 const idf = @import("esp_idf");
-const sys = idf.sys;
 const board = @import("board.zig");
 const config = @import("config.zig");
 const dsp = @import("dsp.zig");
-
-/// 修复 translate-c 匿名 union 偏移错位：与 ESP-IDF v6.1.1 driver/i2s_common.h 逐字节严格对齐
-const I2sChanConfig = extern struct {
-    id: c_int,
-    role: sys.i2s_role_t,
-    dma_desc_num: u32,
-    dma_frame_num: u32,
-    auto_clear_after_cb: bool = false, // offset 16: C union { auto_clear, auto_clear_after_cb }
-    auto_clear_before_cb: bool = false, // offset 17
-    allow_pd: bool = false, // offset 18
-    intr_priority: c_int = 0, // offset 20
-    tx_destination: sys.i2s_destination_t = 0, // offset 24
-    rx_destination: sys.i2s_destination_t = 0, // offset 28
-};
-
-const I2sStdClkConfig = extern struct {
-    sample_rate_hz: u32,
-    clk_src: sys.i2s_clock_src_t = sys.I2S_CLK_SRC_DEFAULT,
-    ext_clk_freq_hz: u32 = 0,
-    mclk_multiple: sys.i2s_mclk_multiple_t = sys.I2S_MCLK_MULTIPLE_256,
-    bclk_div: u32 = 8,
-};
-
-const I2sStdSlotConfig = extern struct {
-    data_bit_width: sys.i2s_data_bit_width_t,
-    slot_bit_width: sys.i2s_slot_bit_width_t,
-    slot_mode: sys.i2s_slot_mode_t = sys.I2S_SLOT_MODE_MONO,
-    slot_mask: sys.i2s_std_slot_mask_t = sys.I2S_STD_SLOT_LEFT,
-    ws_width: u32,
-    ws_pol: bool = false,
-    bit_shift: bool = true,
-    left_align: bool = true,
-    big_endian: bool = false,
-    bit_order_lsb: bool = false,
-};
-
-const I2sStdGpioConfig = extern struct {
-    mclk: c_int = sys.GPIO_NUM_NC,
-    bclk: c_int,
-    ws: c_int,
-    dout: c_int = sys.GPIO_NUM_NC,
-    din: c_int = sys.GPIO_NUM_NC,
-    invert_flags: u32 = 0,
-};
-
-const I2sStdConfig = extern struct {
-    clk_cfg: I2sStdClkConfig,
-    slot_cfg: I2sStdSlotConfig,
-    gpio_cfg: I2sStdGpioConfig,
-};
-
-extern fn i2s_new_channel(chan_cfg: *const I2sChanConfig, ret_tx_handle: ?*sys.i2s_chan_handle_t, ret_rx_handle: ?*sys.i2s_chan_handle_t) sys.esp_err_t;
-extern fn i2s_channel_init_std_mode(handle: sys.i2s_chan_handle_t, std_cfg: *const I2sStdConfig) sys.esp_err_t;
+const hal_i2s = @import("hal/i2s.zig");
 
 /// 静态 BSS 喇叭参考环形缓冲（16 KB，供 AEC 同步读取实际已播出的波形）
 var g_ref_ring: dsp.RefRing = .{};
@@ -78,8 +25,8 @@ var g_play_flush_done: bool = false;
 var g_play_active: bool = false;
 
 pub const Audio = struct {
-    rx_chan: sys.i2s_chan_handle_t = null,
-    tx_chan: sys.i2s_chan_handle_t = null,
+    rx: hal_i2s.RxChannel = .{},
+    tx: hal_i2s.TxChannel = .{},
     playback_aborted: bool = false,
 
     pub fn init() !Audio {
@@ -91,69 +38,26 @@ pub const Audio = struct {
             g_play_buf = try psram.allocator().alloc(i16, play_ring_cap);
         }
 
-        // 1. 初始化麦克风 (I2S_NUM_0 RX)
-        const rx_chan_cfg = I2sChanConfig{
-            .id = sys.I2S_NUM_0,
-            .role = sys.I2S_ROLE_MASTER,
-            .dma_desc_num = 8,
-            .dma_frame_num = 320,
-        };
-        try idf.err.espCheckError(i2s_new_channel(&rx_chan_cfg, null, &self.rx_chan));
+        // 1. 纯 Zig 裸机初始化麦克风 (I2S0 RX + GDMA IN CH0)
+        self.rx = hal_i2s.RxChannel.init(
+            @intCast(board.mic.pin_bclk),
+            @intCast(board.mic.pin_ws),
+            @intCast(board.mic.pin_din),
+        );
 
-        const rx_std_cfg = I2sStdConfig{
-            .clk_cfg = .{ .sample_rate_hz = board.mic.sample_rate },
-            .slot_cfg = .{
-                .data_bit_width = sys.I2S_DATA_BIT_WIDTH_32BIT,
-                .slot_bit_width = sys.I2S_SLOT_BIT_WIDTH_32BIT,
-                .ws_width = 32,
-            },
-            .gpio_cfg = .{
-                .bclk = board.mic.pin_bclk,
-                .ws = board.mic.pin_ws,
-                .din = board.mic.pin_din,
-            },
-        };
-        try idf.err.espCheckError(i2s_channel_init_std_mode(self.rx_chan, &rx_std_cfg));
-        try idf.i2s.channelEnable(self.rx_chan);
-
-        // 2. 初始化 MAX98357A 功放喇叭 (I2S_NUM_1 TX)
-        // 真正开启硬件 auto_clear_after_cb = true：无数据时 DMA 自动输出 0 静音，彻底根治尾音循环与断句复读！
-        const tx_chan_cfg = I2sChanConfig{
-            .id = sys.I2S_NUM_1,
-            .role = sys.I2S_ROLE_MASTER,
-            .dma_desc_num = 8,
-            .dma_frame_num = 320, // 8 * 20ms = 160ms DMA 缓冲
-            .auto_clear_after_cb = true,
-            .auto_clear_before_cb = true,
-        };
-        try idf.err.espCheckError(i2s_new_channel(&tx_chan_cfg, &self.tx_chan, null));
-
-        const tx_std_cfg = I2sStdConfig{
-            .clk_cfg = .{ .sample_rate_hz = board.speaker.sample_rate },
-            .slot_cfg = .{
-                .data_bit_width = sys.I2S_DATA_BIT_WIDTH_16BIT,
-                .slot_bit_width = sys.I2S_SLOT_BIT_WIDTH_16BIT,
-                .slot_mode = sys.I2S_SLOT_MODE_MONO,
-                .slot_mask = sys.I2S_STD_SLOT_BOTH,
-                .ws_width = 16,
-            },
-            .gpio_cfg = .{
-                .bclk = board.speaker.pin_bclk,
-                .ws = board.speaker.pin_ws,
-                .dout = board.speaker.pin_dout,
-            },
-        };
-        try idf.err.espCheckError(i2s_channel_init_std_mode(self.tx_chan, &tx_std_cfg));
-        try idf.i2s.channelEnable(self.tx_chan);
+        // 2. 纯 Zig 裸机初始化 MAX98357A 功放喇叭 (I2S1 TX + GDMA OUT CH0)
+        self.tx = hal_i2s.TxChannel.init(
+            @intCast(board.speaker.pin_bclk),
+            @intCast(board.speaker.pin_ws),
+            @intCast(board.speaker.pin_dout),
+        );
 
         return self;
     }
 
     /// 直接同步写一段 16-bit PCM 到 I2S TX（仅供后台播放线程与开机音使用）
     pub fn playPcm(self: *Audio, samples: []const i16) !void {
-        var written: usize = 0;
-        const bytes = std.mem.sliceAsBytes(samples);
-        try idf.i2s.channelWrite(self.tx_chan, bytes.ptr, bytes.len, &written, 1000);
+        self.tx.write(samples, 1000);
     }
 
     /// 无损入队语音流 PCM（16kHz 原始音量）：
@@ -204,13 +108,14 @@ pub const Audio = struct {
         return g_ref_ring.pop(out);
     }
 
-    /// 用户插话打断时立刻清空 PSRAM 播音缓冲（<20ms 瞬时闭嘴）
+    /// 用户插话打断时立刻清空 PSRAM 与硬件 DMA 播音缓冲（瞬时闭嘴）
     pub fn abortPlayback(self: *Audio) void {
         @atomicStore(bool, &self.playback_aborted, true, .release);
         const w = @atomicLoad(usize, &g_play_w, .acquire);
         @atomicStore(usize, &g_play_r, w, .release);
         @atomicStore(bool, &g_play_flush_done, true, .release);
         @atomicStore(bool, &g_play_active, false, .release);
+        self.tx.clearAll();
         g_ref_ring.clear();
     }
 
@@ -230,10 +135,11 @@ pub const Audio = struct {
         }
     }
 
-    /// 开机双音提示音（启动时尚未开启后台播放线程，直接同步写 I2S）
+    /// 开机双音提示音（启动时尚未开启后台播放线程，直接同步写 I2S 并在尾端冲刷静音）
     pub fn playStartupChime(self: *Audio) !void {
         try self.playToneDirect(587.33, 130, 7200); // D5
         try self.playToneDirect(880.00, 180, 7200); // A5
+        try self.playSilence(180);
     }
 
     pub fn playBeep(self: *Audio) !void {
@@ -281,18 +187,13 @@ pub const Audio = struct {
         while (total < target) {
             const step: usize = @min(target - total, raw.len);
             const wait_ms: u32 = if (total == 0) 0 else 25;
-            var bytes_read: usize = 0;
-            _ = idf.i2s.channelRead(self.rx_chan, &raw, step * @sizeOf(i32), &bytes_read, wait_ms) catch {};
-            const got = bytes_read / @sizeOf(i32);
+            const got = self.rx.read(raw[0..step], wait_ms);
             if (got == 0) break;
             for (0..got) |i| {
                 out[total + i] = @intCast(std.math.clamp(raw[i] >> 14, std.math.minInt(i16), std.math.maxInt(i16)));
             }
             total += got;
-            if (got < step and total == got) {
-                // 首读仅拿到部分字节，下一轮带 25ms 超时补齐
-                continue;
-            }
+            if (got < step and total == got) continue;
             if (got < step) break;
         }
         return total;
@@ -304,16 +205,14 @@ pub const Audio = struct {
         var total: usize = 0;
         while (total < out.len) {
             const n: usize = @min(out.len - total, raw.len);
-            var bytes_read: usize = 0;
-            const ok = if (idf.i2s.channelRead(self.rx_chan, &raw, n * @sizeOf(i32), &bytes_read, timeout_ms)) |_| true else |_| false;
-            const count = bytes_read / @sizeOf(i32);
+            const count = self.rx.read(raw[0..n], timeout_ms);
             if (count > 0) {
                 for (0..count) |i| {
                     out[total + i] = @intCast(std.math.clamp(raw[i] >> 14, std.math.minInt(i16), std.math.maxInt(i16)));
                 }
                 total += count;
             }
-            if (!ok or count < n) break;
+            if (count < n) break;
         }
         return total;
     }
@@ -356,6 +255,7 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
             prebuffer_wait_ticks = 0;
             tail_hold_ticks = 0;
             @atomicStore(bool, &g_play_active, false, .release);
+            snd.tx.clearCompleted();
             idf.rtos.Task.delayMs(10);
             continue;
         }
@@ -382,6 +282,7 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
                 } else {
                     @atomicStore(bool, &g_play_active, false, .release);
                 }
+                snd.tx.clearCompleted();
                 idf.rtos.Task.delayMs(10);
                 continue;
             }
@@ -394,6 +295,7 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
             } else {
                 @atomicStore(bool, &g_play_active, false, .release);
             }
+            snd.tx.clearCompleted();
             idf.rtos.Task.delayMs(10);
             continue;
         }

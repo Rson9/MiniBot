@@ -1,5 +1,5 @@
 //! 纯 Zig 双协议 AI 语音客户端
-//! 复用 ESP-IDF 原生 libtcp_transport.a (esp_transport_ws + mbedTLS + 根证书包)，零手搓 TLS/WS
+//! 基于自研纯 Zig TLS (std.crypto.tls) + RFC 6455 WebSocket (src/ws.zig)，零 mbedTLS/esp_transport 依赖
 //!
 //! 已对接协议:
 //!   1. 小智协议 (Xiaozhi WebSocket): hello / listen / tts / llm emotion / Binary PCM16 / 红外指令
@@ -19,39 +19,11 @@ const opus = @import("opus.zig");
 const tools = @import("tools.zig");
 const pet_face = @import("pet_face.zig");
 const ir = @import("ir.zig");
+const ws_mod = @import("ws.zig");
 
 const log = std.log.scoped(.voice);
 
-// ======================== esp_transport_ws / ssl / tcp C ABI ========================
-
-const TransportHandle = ?*anyopaque;
-const CrtBundleAttachFn = *const fn (?*anyopaque) callconv(.c) sys.esp_err_t;
-
-const WS_OPCODE_TEXT: c_int = 0x01;
-const WS_OPCODE_BINARY: c_int = 0x02;
-const WS_OPCODE_CLOSE: c_int = 0x08;
-const WS_OPCODE_PING: c_int = 0x09;
-const WS_OPCODE_PONG: c_int = 0x0A;
-const WS_OPCODE_FIN: c_int = 0x80;
-
-extern fn esp_transport_tcp_init() TransportHandle;
-extern fn esp_transport_ssl_init() TransportHandle;
-extern fn esp_transport_ssl_crt_bundle_attach(t: TransportHandle, crt_bundle_attach: CrtBundleAttachFn) void;
-extern fn esp_crt_bundle_attach(conf: ?*anyopaque) callconv(.c) sys.esp_err_t;
-extern fn esp_transport_ws_init(parent: TransportHandle) TransportHandle;
-extern fn esp_transport_ws_set_path(t: TransportHandle, path: [*:0]const u8) void;
-extern fn esp_transport_ws_set_headers(t: TransportHandle, headers: [*:0]const u8) sys.esp_err_t;
-extern fn esp_transport_connect(t: TransportHandle, host: [*:0]const u8, port: c_int, timeout_ms: c_int) c_int;
-extern fn esp_transport_read(t: TransportHandle, buffer: [*]u8, len: c_int, timeout_ms: c_int) c_int;
-extern fn esp_transport_poll_read(t: TransportHandle, timeout_ms: c_int) c_int;
-extern fn esp_transport_ws_send_raw(t: TransportHandle, opcode: c_int, b: [*]const u8, len: c_int, timeout_ms: c_int) c_int;
-extern fn esp_transport_ws_get_read_opcode(t: TransportHandle) c_int;
-extern fn esp_transport_ws_get_read_payload_len(t: TransportHandle) c_int;
-extern fn esp_transport_ws_get_fin_flag(t: TransportHandle) bool;
-extern fn esp_transport_get_socket(t: TransportHandle) c_int;
-extern fn esp_transport_close(t: TransportHandle) c_int;
-extern fn esp_transport_destroy(t: TransportHandle) sys.esp_err_t;
-extern fn lwip_setsockopt(s: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
+const TransportHandle = *ws_mod.WsClient;
 
 // ======================== 跨任务共享状态 ========================
 
@@ -254,7 +226,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
         const rt_mode = config.settings.realtime_mode;
         log.info("正在连接语音服务 ({s}/{s}): {s}", .{ @tagName(proto), @tagName(rt_mode), config.settings.serverUrl() });
 
-        runSession(proto, rt_mode, &url, frontend, detector, cnn_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rt_fifo, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
+        runSession(alloc, proto, rt_mode, &url, frontend, detector, cnn_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rt_fifo, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
 
         @atomicStore(bool, &g_connected, false, .release);
         pushMood(.idle);
@@ -401,6 +373,7 @@ fn runOfflineWakeMonitor(
 }
 
 fn runSession(
+    alloc: std.mem.Allocator,
     proto: config.ServerProto,
     rt_mode: config.RealtimeMode,
     url: *const ParsedUrl,
@@ -420,27 +393,6 @@ fn runSession(
     tx_buf: []u8,
     pcm_out: []i16,
 ) void {
-    const parent = if (url.is_wss) blk: {
-        const ssl = esp_transport_ssl_init();
-        if (ssl == null) return;
-        esp_transport_ssl_crt_bundle_attach(ssl, esp_crt_bundle_attach);
-        break :blk ssl;
-    } else blk: {
-        const tcp = esp_transport_tcp_init();
-        if (tcp == null) return;
-        break :blk tcp;
-    };
-    defer _ = esp_transport_destroy(parent);
-
-    const ws = esp_transport_ws_init(parent);
-    if (ws == null) return;
-    defer {
-        _ = esp_transport_close(ws);
-        _ = esp_transport_destroy(ws);
-    }
-
-    esp_transport_ws_set_path(ws, url.pathZ());
-
     // 组装不同协议的 HTTP Upgrade Headers（统一附带 STA MAC 作为 Device-Id，供 EchoMe 硬件设备管理与单会话绑定）
     var hdr_buf: [512]u8 = @splat(0);
     var mac: [6]u8 = @splat(0);
@@ -472,29 +424,20 @@ fn runSession(
                 .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5] },
             ) catch "",
     };
-    if (hdr_str.len > 0) {
-        hdr_buf[hdr_str.len] = 0;
-        _ = esp_transport_ws_set_headers(ws, @ptrCast(&hdr_buf));
-    }
 
-    if (esp_transport_connect(ws, url.hostZ(), @intCast(url.port), 8000) < 0) {
-        log.warn("语音服务连接失败 ({s}:{d})", .{ std.mem.sliceTo(&url.host, 0), url.port });
+    const host_slice = std.mem.sliceTo(&url.host, 0);
+    const path_slice = std.mem.sliceTo(&url.path, 0);
+    const ws = ws_mod.WsClient.connect(alloc, host_slice, url.port, path_slice, url.is_wss, hdr_str) catch |err| {
+        log.warn("语音服务连接失败 ({s}:{d}): {s}", .{ host_slice, url.port, @errorName(err) });
         return;
-    }
-
-    // 禁用 TCP Nagle 攒包延迟，使音频流、句尾 commit 与工具回包 0ms 立即发出
-    const sock = esp_transport_get_socket(ws);
-    if (sock >= 0) {
-        const nodelay: c_int = 1;
-        _ = lwip_setsockopt(sock, sys.IPPROTO_TCP, sys.TCP_NODELAY, &nodelay, @sizeOf(c_int));
-    }
+    };
+    defer ws.deinit();
 
     @atomicStore(bool, &g_connected, true, .release);
     log.info("语音服务已连接 ({s}/{s})", .{ @tagName(proto), @tagName(rt_mode) });
 
     // 若已录制自定义唤醒词或内置了 MiniBot 权重，默认离线待机（不传音频省流量）；喊出唤醒词或按 BOOT 键后唤醒进入对话
     var awake = !hasAnyWakeWord();
-    const host_slice = std.mem.sliceTo(&url.host, 0);
     const is_openai_official = std.mem.endsWith(u8, host_slice, "openai.com");
     var rt_audio_ready = false;
     var rt_audio_opening = false;
@@ -539,10 +482,6 @@ fn runSession(
     var ptt_pending = false;
     var was_active_speaking = false;
     var silence_frames: u32 = 0;
-    var msg_len: usize = 0;
-    var msg_opcode: c_int = 0;
-    var frame_rem: usize = 0;
-    var msg_overflow = false;
 
     var awake_idle_frames: u32 = 0;
     var ping_frames: u32 = 0;
@@ -592,114 +531,48 @@ fn runSession(
             }
         }
 
-        // 1. 线速排空服务端所有已到达的 WS 消息：
-        //    阻塞等待放在 poll_read (4ms) 而非麦克风 I2S，使音频帧、思考流与工具调用到达后 <0.1ms 立即高速排空，彻底消除 TCP 零窗口回压！
+        // 1. 线速排空服务端所有已到达的 WS 消息（纯 Zig RFC 6455 自动重组分片与 PING/PONG）
         var rx_burst: usize = 0;
-        rx_loop: while (rx_burst < 128) : (rx_burst += 1) {
-            if (frame_rem == 0) {
-                const wait_ms: c_int = if (rx_burst == 0) 4 else 0;
-                const poll = esp_transport_poll_read(ws, wait_ms);
-                if (poll < 0) return;
-                if (poll == 0) break;
+        while (rx_burst < 128) : (rx_burst += 1) {
+            const wait_ms: c_int = if (rx_burst == 0) 4 else 0;
+            const maybe_msg = ws.recvMessage(rx_buf, wait_ms) catch return;
+            const msg = maybe_msg orelse break;
 
-                const space = rx_buf.len - msg_len;
-                const use_rx = (space > 0 and !msg_overflow);
-                const dst_ptr: [*]u8 = if (use_rx) rx_buf.ptr + msg_len else &ws_discard_buf;
-                const max_len: c_int = @intCast(if (use_rx) space else ws_discard_buf.len);
-
-                const r = esp_transport_read(ws, dst_ptr, max_len, 250);
-                if (r < 0) return;
-                const raw_op = esp_transport_ws_get_read_opcode(ws);
-                if (r == 0) {
-                    // raw_op == 0x100 (WS_TRANSPORT_OPCODES_NONE) 表示读超时或底层已自动处理的 PING/PONG；
-                    // 若 raw_op < 0x100 (如 0x00)，则是 gorilla/websocket 大包末尾发出的 0 字节 FIN=1 结束续帧 (0x80 0x00)，必须继续向下触发 FIN 派发！
-                    if ((raw_op & 0x100) != 0) break;
+            if (msg.opcode == .binary) {
+                if (opus_dec.decode(msg.payload, pcm_out)) |decoded| {
+                    playRawPcmBytes(std.mem.sliceAsBytes(decoded));
                 }
-
-                const got: usize = @intCast(r);
-                const op = raw_op & 0x0F;
-                if (msg_len == 0 and op != 0) msg_opcode = op;
-                const plen_c = esp_transport_ws_get_read_payload_len(ws);
-                const plen: usize = if (plen_c > r) @intCast(plen_c) else got;
-                frame_rem = plen - got;
-
-                if (got > 0) {
-                    if (use_rx) {
-                        msg_len += got;
-                    } else {
-                        msg_overflow = true;
-                    }
+            } else if (msg.opcode == .text) {
+                switch (proto) {
+                    .xiaozhi => handleXiaozhiJson(
+                        ws,
+                        tx_buf,
+                        msg.payload,
+                        &session_id,
+                        &session_id_len,
+                        &speaking,
+                    ),
+                    .realtime => handleRealtimeJson(
+                        ws,
+                        rt_mode,
+                        tx_buf,
+                        msg.payload,
+                        pcm_out,
+                        &speaking,
+                        &thinking,
+                        &rx_audio_chunks,
+                        &rx_audio_gap_frames,
+                        &tool_mood_frames,
+                        &rt_audio_ready,
+                        &rt_audio_opening,
+                        &rt_retry_cooldown,
+                        &rt_fail_streak,
+                        &awake,
+                        &active_resp_id,
+                        &active_resp_id_len,
+                        ignored_resp_id[0..ignored_resp_id_len],
+                    ),
                 }
-            }
-
-            // esp_transport_ws_get_fin_flag 在首段 TCP (1.4KB) 读完 WS 头后即置 true；
-            // 必须继续读完当前 WS 帧的剩余 frame_rem 字节，绝不能提前截断丢弃大包！
-            while (frame_rem > 0) {
-                const space = rx_buf.len - msg_len;
-                const use_rx = (space > 0 and !msg_overflow);
-                const dst_ptr: [*]u8 = if (use_rx) rx_buf.ptr + msg_len else &ws_discard_buf;
-                const cap: usize = if (use_rx) space else ws_discard_buf.len;
-                const to_read: c_int = @intCast(@min(cap, frame_rem));
-
-                const r = esp_transport_read(ws, dst_ptr, to_read, 250);
-                if (r < 0) return;
-                if (r == 0) break :rx_loop; // Wi-Fi 瞬时抖动未收齐，保留 frame_rem 下一轮无缝续读
-
-                const got: usize = @intCast(r);
-                frame_rem -|= got;
-                if (use_rx) {
-                    msg_len += got;
-                } else {
-                    msg_overflow = true;
-                }
-            }
-
-            if (esp_transport_ws_get_fin_flag(ws)) {
-                if (!msg_overflow and msg_len > 0) {
-                    if (msg_opcode == WS_OPCODE_CLOSE) return;
-                    if (msg_opcode == WS_OPCODE_PING) {
-                        _ = esp_transport_ws_send_raw(ws, WS_OPCODE_PONG | WS_OPCODE_FIN, rx_buf.ptr, @intCast(msg_len), 1000);
-                    } else if (msg_opcode == WS_OPCODE_BINARY) {
-                        // 小智协议下行二进制 Opus 帧（自动适配 16k/24k/48k）解码为 16kHz PCM16 播放
-                        if (opus_dec.decode(rx_buf[0..msg_len], pcm_out)) |decoded| {
-                            playRawPcmBytes(std.mem.sliceAsBytes(decoded));
-                        }
-                    } else if (msg_opcode == WS_OPCODE_TEXT) {
-                        switch (proto) {
-                            .xiaozhi => handleXiaozhiJson(
-                                ws,
-                                tx_buf,
-                                rx_buf[0..msg_len],
-                                &session_id,
-                                &session_id_len,
-                                &speaking,
-                            ),
-                            .realtime => handleRealtimeJson(
-                                ws,
-                                rt_mode,
-                                tx_buf,
-                                rx_buf[0..msg_len],
-                                pcm_out,
-                                &speaking,
-                                &thinking,
-                                &rx_audio_chunks,
-                                &rx_audio_gap_frames,
-                                &tool_mood_frames,
-                                &rt_audio_ready,
-                                &rt_audio_opening,
-                                &rt_retry_cooldown,
-                                &rt_fail_streak,
-                                &awake,
-                                &active_resp_id,
-                                &active_resp_id_len,
-                                ignored_resp_id[0..ignored_resp_id_len],
-                            ),
-                        }
-                    }
-                }
-                msg_len = 0;
-                msg_opcode = 0;
-                msg_overflow = false;
             }
         }
 
@@ -738,7 +611,7 @@ fn runSession(
         }
         if (ping_frames >= 1000) {
             ping_frames = 0;
-            _ = esp_transport_ws_send_raw(ws, WS_OPCODE_PING | WS_OPCODE_FIN, &ws_tx_scratch, 0, 1000);
+            _ = ws.sendPing();
         }
 
         const samples = pcm_in[0..samples_read];
@@ -1502,21 +1375,12 @@ fn playRawPcmBytes(bytes: []const u8) void {
     snd.playPcmScaled(ptr[0..sample_count], config.settings.volume) catch {};
 }
 
-/// esp_transport_ws_send_raw 会原地对发送缓冲做 XOR Masking，绝不能直接传 Flash .rodata 常量切片！
-/// 统一拷贝到可写 RAM 缓冲再发送，彻底杜绝 Dbus write to cache rejected 崩溃。
-var ws_tx_scratch: [4608]u8 = undefined;
-var ws_discard_buf: [512]u8 = undefined;
-
 fn wsSendText(ws: TransportHandle, data: []const u8) bool {
-    if (data.len > ws_tx_scratch.len) return false;
-    @memcpy(ws_tx_scratch[0..data.len], data);
-    return esp_transport_ws_send_raw(ws, WS_OPCODE_TEXT | WS_OPCODE_FIN, &ws_tx_scratch, @intCast(data.len), 2000) >= 0;
+    return ws.sendText(data);
 }
 
 fn wsSendBinary(ws: TransportHandle, data: []const u8) bool {
-    if (data.len > ws_tx_scratch.len) return false;
-    @memcpy(ws_tx_scratch[0..data.len], data);
-    return esp_transport_ws_send_raw(ws, WS_OPCODE_BINARY | WS_OPCODE_FIN, &ws_tx_scratch, @intCast(data.len), 2000) >= 0;
+    return ws.sendBinary(data);
 }
 
 /// 累积满标准 60ms (960 样本) 后编码为单帧 Opus 二进制包发送，兼容所有小智/EchoMe 服务端
