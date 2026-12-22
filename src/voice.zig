@@ -8,6 +8,7 @@
 const std = @import("std");
 const idf = @import("esp_idf");
 const sys = idf.sys;
+const os = @import("os.zig");
 const config = @import("config.zig");
 const wifi = @import("wifi.zig");
 const ble = @import("ble.zig");
@@ -95,7 +96,7 @@ pub fn start(snd: *audio.Audio, ir_dev: *const ir.IrTransceiver) !void {
     g_ir = ir_dev;
     // 将重负载音频 DSP + KWS + Opus + WS 绑定到独立 CPU Core 1，
     // 让 Core 0 专心跑 Wi-Fi / TCP / 30FPS 屏幕动效与按键，彻底消除说话时卡顿
-    _ = try idf.rtos.Task.createPinnedToCore(voiceTask, "zig_voice", 32768, null, 2, 1);
+    try os.spawnPinned(voiceTask, "zig_voice", 32768, 2, .core1);
     log.info("语音客户端任务已启动 (支持小智协议 & OpenAI Realtime)", .{});
 }
 
@@ -212,13 +213,13 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
             if (!ble.isProvisioning() and hasAnyWakeWord()) {
                 runOfflineWakeMonitor(frontend, detector, cnn_det, pcm_in, ref_in);
             } else {
-                idf.rtos.Task.delayMs(200);
+                os.sleepMs(200);
             }
             continue;
         }
 
         const url = parseWsUrl(config.settings.serverUrl()) orelse {
-            idf.rtos.Task.delayMs(1000);
+            os.sleepMs(1000);
             continue;
         };
 
@@ -233,9 +234,9 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
 
         // 若是用户修改配置触发重连，立刻重连；否则退避 3 秒
         if (@atomicRmw(bool, &g_reconnect_req, .Xchg, false, .acq_rel)) {
-            idf.rtos.Task.delayMs(200);
+            os.sleepMs(200);
         } else {
-            idf.rtos.Task.delayMs(3000);
+            os.sleepMs(3000);
         }
     }
 }
@@ -293,7 +294,7 @@ fn runWakeEnrollLoop(
                         @atomicStore(i8, &g_enroll_step, next_step, .release);
                         log.info("唤醒词第 {d}/3 遍已录制，请继续说下一遍...", .{next_step});
                         // 短暂冷却 450ms，避免提示音被立刻录进下一遍
-                        idf.rtos.Task.delayMs(450);
+                        os.sleepMs(450);
                     }
                 }
                 detector.resetUtterance();
@@ -315,7 +316,7 @@ fn runOfflineWakeMonitor(
     ref_in: []i16,
 ) void {
     const snd = g_audio orelse {
-        idf.rtos.Task.delayMs(200);
+        os.sleepMs(200);
         return;
     };
     detector.resetUtterance();
@@ -352,7 +353,7 @@ fn runOfflineWakeMonitor(
                         log.info("离线唤醒命中！(DTW 距离={d}/1000)", .{dist_milli});
                         snd.triggerBeep();
                         pushMood(.happy);
-                        idf.rtos.Task.delayMs(500);
+                        os.sleepMs(500);
                     }
                     detector.resetUtterance();
                 }
@@ -365,7 +366,7 @@ fn runOfflineWakeMonitor(
                 snd.triggerBeep();
                 pushMood(.happy);
                 // 冷却 1.5 秒并清空滑窗，避免自身提示音回灌再次触发
-                idf.rtos.Task.delayMs(1500);
+                os.sleepMs(1500);
                 cnn_det.reset();
             }
         }
@@ -607,7 +608,7 @@ fn runSession(
         // 待机期间每 ~20 秒发一次 WS PING 保活，防止 EchoMe 60 秒读超时断连；每 16 帧主动让出 1ms 确保 Core 1 IDLE1 喂狗零饥饿
         ping_frames += 1;
         if ((ping_frames & 15) == 0) {
-            idf.rtos.Task.delayMs(1);
+            os.sleepMs(1);
         }
         if (ping_frames >= 1000) {
             ping_frames = 0;

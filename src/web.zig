@@ -10,6 +10,7 @@
 const std = @import("std");
 const idf = @import("esp_idf");
 const sys = idf.sys;
+const os = @import("os.zig");
 const wifi = @import("wifi.zig");
 const ble = @import("ble.zig");
 const voice = @import("voice.zig");
@@ -170,7 +171,7 @@ pub fn takePendingSysAction() SysAction {
 
 /// 启动内嵌 HTTP 控制台 (端口 80)
 pub fn start() !void {
-    _ = try idf.rtos.Task.create(httpServerTask, "zig_http", 16384, null, 4);
+    try os.spawn(httpServerTask, "zig_http", 16384, 4);
     log.info("全功能 Web 控制台已启动 (HTTP :80 -> http://minibot.local/)", .{});
 }
 

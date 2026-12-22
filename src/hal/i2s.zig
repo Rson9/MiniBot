@@ -7,7 +7,16 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const gpio = @import("gpio.zig");
-const idf = if (builtin.os.tag == .freestanding) @import("esp_idf") else struct {};
+const rt = if (builtin.os.tag == .freestanding) struct {
+    extern fn vTaskDelay(ticks: u32) void;
+} else struct {
+    fn vTaskDelay(_: u32) void {}
+};
+
+inline fn sleepMs(ms: u32) void {
+    const ticks: u32 = if (ms == 0) 0 else @max(@as(u32, 1), (ms * 100 + 999) / 1000);
+    rt.vTaskDelay(ticks);
+}
 
 // ======================== 寄存器基址 ========================
 
@@ -32,6 +41,9 @@ const sig_i2s0i_ws_out: u32 = 27;
 const sig_i2s1o_bck_out: u32 = 28;
 const sig_i2s1o_ws_out: u32 = 29;
 const sig_i2s1o_sd_out: u32 = 30;
+
+// GDMA 通道选择: 使用最高通道 CH4 (stride = 0xC0 -> offset = 0x300)，彻底避开 WPA2 AES/SHA 硬件加密从 CH0 起分配的共享通道
+const gdma_ch_off: usize = 4 * 0xC0;
 
 // GDMA 外设触发源编号 (gdma_reg.h)
 const gdma_peri_i2s0: u32 = 3;
@@ -163,17 +175,17 @@ pub const RxChannel = struct {
             };
         }
 
-        // 6. 配置并启动 GDMA IN CH0 (peri_sel = 3 -> I2S0)
-        const in_conf0 = reg(gdma_base, 0x00);
+        // 6. 配置并启动 GDMA IN CH4 (peri_sel = 3 -> I2S0)
+        const in_conf0 = reg(gdma_base, gdma_ch_off + 0x00);
         in_conf0.* = 1; // IN_RST
         in_conf0.* = (1 << 3) | (1 << 2); // IN_DATA_BURST_EN | INDSCR_BURST_EN
-        reg(gdma_base, 0x04).* = 0; // IN_CHECK_OWNER = 0 (永不卡死)
-        reg(gdma_base, 0x10).* = 0; // 关闭中断 (轮询 owner 位零开销)
-        reg(gdma_base, 0x14).* = 0xFFFF_FFFF; // 清空挂起状态
-        reg(gdma_base, 0x48).* = gdma_peri_i2s0; // GDMA_IN_PERI_SEL_CH0
+        reg(gdma_base, gdma_ch_off + 0x04).* = 0; // IN_CHECK_OWNER = 0 (永不卡死)
+        reg(gdma_base, gdma_ch_off + 0x10).* = 0; // 关闭中断 (轮询 owner 位零开销)
+        reg(gdma_base, gdma_ch_off + 0x14).* = 0xFFFF_FFFF; // 清空挂起状态
+        reg(gdma_base, gdma_ch_off + 0x48).* = gdma_peri_i2s0; // GDMA_IN_PERI_SEL_CH4
 
         const addr20: u32 = @truncate(@intFromPtr(&rx_descs[0]) & 0xFFFFF);
-        reg(gdma_base, 0x20).* = (1 << 22) | (1 << 20) | addr20; // INLINK_START | INLINK_AUTO_RET | ADDR
+        reg(gdma_base, gdma_ch_off + 0x20).* = (1 << 22) | (1 << 20) | addr20; // INLINK_START | INLINK_AUTO_RET | ADDR
 
         // 7. 启动 I2S0 RX
         reg(i2s0_base, 0x20).* |= (1 << 8);
@@ -194,7 +206,7 @@ pub const RxChannel = struct {
                 if (waited_ms >= timeout_ms) break;
                 if (builtin.os.tag == .freestanding) {
                     const step: u32 = @min(@as(u32, 2), timeout_ms - waited_ms);
-                    idf.rtos.Task.delayMs(step);
+                    sleepMs(step);
                     waited_ms += step;
                 } else break;
                 continue;
@@ -269,18 +281,18 @@ pub const TxChannel = struct {
             };
         }
 
-        // 6. 配置并启动 GDMA OUT CH0 (peri_sel = 4 -> I2S1)
+        // 6. 配置并启动 GDMA OUT CH4 (peri_sel = 4 -> I2S1)
         // OUT_DATA_BURST_EN(5) | OUTDSCR_BURST_EN(4) | OUT_EOF_MODE(3) | OUT_AUTO_WRBACK(2)
-        const out_conf0 = reg(gdma_base, 0x60);
+        const out_conf0 = reg(gdma_base, gdma_ch_off + 0x60);
         out_conf0.* = 1; // OUT_RST
         out_conf0.* = (1 << 5) | (1 << 4) | (1 << 3) | (1 << 2);
-        reg(gdma_base, 0x64).* = 0; // OUT_CHECK_OWNER = 0 (欠载时不卡死，配合自动清零输出纯净静音)
-        reg(gdma_base, 0x70).* = 0; // 关闭中断
-        reg(gdma_base, 0x74).* = 0xFFFF_FFFF;
-        reg(gdma_base, 0xA8).* = gdma_peri_i2s1; // GDMA_OUT_PERI_SEL_CH0
+        reg(gdma_base, gdma_ch_off + 0x64).* = 0; // OUT_CHECK_OWNER = 0 (欠载时不卡死，配合自动清零输出纯净静音)
+        reg(gdma_base, gdma_ch_off + 0x70).* = 0; // 关闭中断
+        reg(gdma_base, gdma_ch_off + 0x74).* = 0xFFFF_FFFF;
+        reg(gdma_base, gdma_ch_off + 0xA8).* = gdma_peri_i2s1; // GDMA_OUT_PERI_SEL_CH4
 
         const addr20: u32 = @truncate(@intFromPtr(&tx_descs[0]) & 0xFFFFF);
-        reg(gdma_base, 0x80).* = (1 << 21) | addr20; // OUTLINK_START | ADDR
+        reg(gdma_base, gdma_ch_off + 0x80).* = (1 << 21) | addr20; // OUTLINK_START | ADDR
 
         // 7. 启动 I2S1 TX
         reg(i2s1_base, 0x24).* |= (1 << 8);
@@ -326,7 +338,7 @@ pub const TxChannel = struct {
                     if (waited_ms >= timeout_ms) break;
                     if (builtin.os.tag == .freestanding) {
                         const step: u32 = @min(@as(u32, 2), timeout_ms - waited_ms);
-                        idf.rtos.Task.delayMs(step);
+                        sleepMs(step);
                         waited_ms += step;
                     } else break;
                     continue;

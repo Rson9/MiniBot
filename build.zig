@@ -38,14 +38,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "hw_support", .module = hw_support_mod },
         },
     });
-    const rtos_mod = b.createModule(.{
-        .root_source_file = b.path("imports/rtos.zig"),
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "error", .module = err_mod },
-        },
-    });
-
     const esp_idf_mod = b.createModule(.{
         .root_source_file = b.path("src/esp_idf.zig"),
         .imports = &.{
@@ -54,7 +46,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "log", .module = log_mod },
             .{ .name = "heap", .module = heap_mod },
             .{ .name = "panic", .module = panic_mod },
-            .{ .name = "rtos", .module = rtos_mod },
         },
     });
 

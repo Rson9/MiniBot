@@ -2,7 +2,7 @@
 //! 完全基于自研裸机 HAL (hal/spi.zig + hal/gpio.zig)，零 esp_driver_spi / esp_driver_gpio 依赖
 
 const std = @import("std");
-const idf = @import("esp_idf");
+const os = @import("os.zig");
 const board = @import("board.zig");
 const gpio = @import("hal/gpio.zig");
 const spi = @import("hal/spi.zig");
@@ -37,23 +37,23 @@ pub const St7789 = struct {
 
         // 硬件复位
         self.pin_rst.setLow();
-        idf.rtos.Task.delayMs(50);
+        os.sleepMs(50);
         self.pin_rst.setHigh();
-        idf.rtos.Task.delayMs(120);
+        os.sleepMs(120);
 
         // ST7789 标准初始化序列
         self.sendCmd(0x01); // SWRESET
-        idf.rtos.Task.delayMs(150);
+        os.sleepMs(150);
 
         self.sendCmd(0x11); // SLPOUT
-        idf.rtos.Task.delayMs(120);
+        os.sleepMs(120);
 
         self.sendCmdData(0x3A, &.{0x55}); // COLMOD: 16-bit RGB565
         self.sendCmdData(0x36, &.{0x00}); // MADCTL: 正常方向
         self.sendCmd(0x21); // INVON: ST7789 IPS 反色校准
         self.sendCmd(0x13); // NORON
         self.sendCmd(0x29); // DISPON
-        idf.rtos.Task.delayMs(50);
+        os.sleepMs(50);
 
         self.initBacklightPwm();
         self.setBrightness(100);

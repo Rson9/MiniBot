@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const idf = @import("esp_idf");
+const os = @import("os.zig");
 const board = @import("board.zig");
 const config = @import("config.zig");
 const dsp = @import("dsp.zig");
@@ -73,7 +74,7 @@ pub const Audio = struct {
             const r = @atomicLoad(usize, &g_play_r, .acquire);
             const free_space = play_ring_cap -| (w -% r);
             if (free_space == 0) {
-                idf.rtos.Task.delayMs(10);
+                os.sleepMs(10);
                 continue;
             }
             const to_write = @min(samples.len - offset, free_space);
@@ -154,7 +155,7 @@ pub const Audio = struct {
     /// 启动独立流式播音 + 提示音后台线程（绑定到 Core 1，独占 I2S TX 避免并发写冲突）
     pub fn startBeepWorker(self: *Audio) !void {
         beep_audio_ptr = self;
-        _ = try idf.rtos.Task.createPinnedToCore(audioTxWorkerTask, "zig_play", 8192, null, 3, 1);
+        try os.spawnPinned(audioTxWorkerTask, "zig_play", 8192, 3, .core1);
     }
 
     fn playToneDirect(self: *Audio, freq_hz: f32, duration_ms: u32, amplitude: f32) !void {
@@ -234,7 +235,7 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
 
     while (true) {
         const snd = beep_audio_ptr orelse {
-            idf.rtos.Task.delayMs(20);
+            os.sleepMs(20);
             continue;
         };
 
@@ -247,7 +248,7 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
 
         // 2. 流式播音抖动缓冲出队
         const ring = g_play_buf orelse {
-            idf.rtos.Task.delayMs(10);
+            os.sleepMs(10);
             continue;
         };
         if (@atomicLoad(bool, &snd.playback_aborted, .acquire)) {
@@ -256,7 +257,7 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
             tail_hold_ticks = 0;
             @atomicStore(bool, &g_play_active, false, .release);
             snd.tx.clearCompleted();
-            idf.rtos.Task.delayMs(10);
+            os.sleepMs(10);
             continue;
         }
 
@@ -283,7 +284,7 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
                     @atomicStore(bool, &g_play_active, false, .release);
                 }
                 snd.tx.clearCompleted();
-                idf.rtos.Task.delayMs(10);
+                os.sleepMs(10);
                 continue;
             }
         }
@@ -296,7 +297,7 @@ fn audioTxWorkerTask(_: ?*anyopaque) callconv(.c) void {
                 @atomicStore(bool, &g_play_active, false, .release);
             }
             snd.tx.clearCompleted();
-            idf.rtos.Task.delayMs(10);
+            os.sleepMs(10);
             continue;
         }
 

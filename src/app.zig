@@ -6,6 +6,7 @@ const idf = @import("esp_idf");
 const sys = idf.sys;
 
 const board = @import("board.zig");
+const os = @import("os.zig");
 const gpio = @import("hal/gpio.zig");
 const st7789 = @import("st7789.zig");
 const pet_face = @import("pet_face.zig");
@@ -219,11 +220,11 @@ fn run() !void {
             .none => {},
             .reboot => {
                 log.warn("收到 Web 重启指令，即将重启...", .{});
-                idf.rtos.Task.delayMs(300);
+                os.sleepMs(300);
                 sys.esp_restart();
             },
             .factory_reset => {
-                idf.rtos.Task.delayMs(300);
+                os.sleepMs(300);
                 config.factoryReset();
             },
         }
@@ -283,7 +284,7 @@ fn run() !void {
         face.render(fb);
         screen.flush(fb);
 
-        idf.rtos.Task.delayMs(33);
+        os.sleepMs(33);
     }
 }
 

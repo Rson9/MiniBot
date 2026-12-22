@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const os = @import("../os.zig");
 const proto = @import("proto.zig");
 const dhcp_dns = @import("dhcp_dns.zig");
 const tcp = @import("tcp.zig");
@@ -43,16 +44,14 @@ fn randU32() u32 {
 
 // ======================== 跨任务轻量原子锁 ========================
 
-var g_lock: u32 = 0;
+var g_lock: os.SpinLock = .{};
 
 inline fn lock() void {
-    while (@cmpxchgWeak(u32, &g_lock, 0, 1, .acquire, .monotonic) != null) {
-        if (is_esp) idf.rtos.Task.delayMs(1);
-    }
+    g_lock.lock();
 }
 
 inline fn unlock() void {
-    @atomicStore(u32, &g_lock, 0, .release);
+    g_lock.unlock();
 }
 
 // ======================== L2 RX 环形队列 (Wi-Fi ISR/Task -> zig_net) ========================
@@ -220,7 +219,7 @@ pub fn init(mac: [6]u8, got_ip_cb: *const fn (ip: [4]u8) void) !void {
         g_tcp.tx_fn = tcpTxCallback;
 
         _ = esp_l2.esp_wifi_internal_reg_rxcb(wifi_if_sta, wifiRxCallback);
-        _ = try idf.rtos.Task.createPinnedToCore(netTask, "zig_net", 8192, null, 4, 0);
+        try os.spawnPinned(netTask, "zig_net", 8192, 4, .core0);
     }
     g_started = true;
     log.info("纯 Zig TCP/IP 协议栈就绪 (MAC={x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2})", .{
@@ -296,7 +295,7 @@ pub fn resolve(host: []const u8, timeout_ms: u32) ![4]u8 {
             sendUdp(g_lease.dns, 53000 +% (txid & 0x0FFF), dhcp_dns.dns_port, qbuf[0..qlen], 64);
             unlock();
         }
-        if (is_esp) idf.rtos.Task.delayMs(10);
+        if (is_esp) os.sleepMs(10);
         waited += 10;
     }
     g_dns_pending = false;
@@ -319,7 +318,7 @@ pub fn tcpAccept(port: u16, timeout_ms: u32) ?usize {
         unlock();
         if (maybe) |h| return h;
         if (waited >= timeout_ms) return null;
-        if (is_esp) idf.rtos.Task.delayMs(10);
+        if (is_esp) os.sleepMs(10);
         waited += 10;
     }
 }
@@ -334,7 +333,7 @@ pub fn tcpConnect(dst_ip: [4]u8, dst_port: u16, timeout_ms: u32) !usize {
         while (arp_wait < 1200) : (arp_wait += 20) {
             if ((arp_wait % 200) == 0) sendArpRequest(hop);
             if (arpLookup(hop) != null) break;
-            if (is_esp) idf.rtos.Task.delayMs(20);
+            if (is_esp) os.sleepMs(20);
         }
     }
 
@@ -352,7 +351,7 @@ pub fn tcpConnect(dst_ip: [4]u8, dst_port: u16, timeout_ms: u32) !usize {
         unlock();
         if (st == .established) return h;
         if (st == .closed) return error.ConnectFailed;
-        if (is_esp) idf.rtos.Task.delayMs(10);
+        if (is_esp) os.sleepMs(10);
     }
     tcpClose(h);
     return error.ConnectTimeout;
@@ -367,7 +366,7 @@ pub fn tcpPollRead(h: usize, wait_ms: u32) !bool {
         if (ready) return true;
         if (waited >= wait_ms) return false;
         const step: u32 = @min(@as(u32, 2), wait_ms - waited);
-        if (is_esp) idf.rtos.Task.delayMs(step);
+        if (is_esp) os.sleepMs(step);
         waited += step;
     }
 }
@@ -387,7 +386,7 @@ pub fn tcpRecv(h: usize, dst: []u8, timeout_ms: u32) !usize {
         if (eof) return 0;
         if (waited >= timeout_ms) return error.Timeout;
         const step: u32 = @min(@as(u32, 2), timeout_ms - waited);
-        if (is_esp) idf.rtos.Task.delayMs(step);
+        if (is_esp) os.sleepMs(step);
         waited += step;
     }
 }
@@ -407,7 +406,7 @@ pub fn tcpSendAll(h: usize, data: []const u8, timeout_ms: u32) !void {
             waited = 0;
         } else {
             if (waited >= timeout_ms) return error.Timeout;
-            if (is_esp) idf.rtos.Task.delayMs(5);
+            if (is_esp) os.sleepMs(5);
             waited += 5;
         }
     }
@@ -453,7 +452,7 @@ fn netTask(_: ?*anyopaque) callconv(.c) void {
         }
 
         if (processed == 0 and is_esp) {
-            idf.rtos.Task.delayMs(2);
+            os.sleepMs(2);
         }
     }
 }
