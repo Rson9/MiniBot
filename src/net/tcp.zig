@@ -112,6 +112,7 @@ pub const Engine = struct {
 
     tx_ctx: ?*anyopaque = null,
     tx_fn: ?TxSegmentFn = null,
+    isn_fn: ?*const fn () u32 = null,
 
     pub fn attachRxBuffers(self: *Engine, pool: []u8, per_conn_cap: usize) void {
         std.debug.assert(per_conn_cap > 0 and (per_conn_cap & (per_conn_cap - 1)) == 0);
@@ -147,6 +148,7 @@ pub const Engine = struct {
     }
 
     fn nextIsn(self: *Engine) u32 {
+        if (self.isn_fn) |f| return f();
         self.isn_counter +%= 0x0101_0307;
         return self.isn_counter;
     }

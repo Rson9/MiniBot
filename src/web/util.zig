@@ -29,11 +29,15 @@ pub fn appendJsonEscaped(out: []u8, pos: *usize, s: []const u8) void {
 }
 
 pub fn sendResponse(fd: usize, status: []const u8, content_type: []const u8, body: []const u8) void {
-    var hdr_buf: [256]u8 = undefined;
+    sendResponseWithHeaders(fd, status, content_type, "", body);
+}
+
+pub fn sendResponseWithHeaders(fd: usize, status: []const u8, content_type: []const u8, extra_hdrs: []const u8, body: []const u8) void {
+    var hdr_buf: [384]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
-        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        .{ status, content_type, body.len },
+        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\n{s}Connection: close\r\n\r\n",
+        .{ status, content_type, body.len, extra_hdrs },
     ) catch return;
     net.tcpSendAll(fd, hdr, 3000) catch {};
     net.tcpSendAll(fd, body, 3000) catch {};

@@ -6,6 +6,8 @@ const std = @import("std");
 const sys = @import("../idf_min.zig");
 const board = @import("../board.zig");
 const kv = @import("../storage/kv.zig");
+const secret = @import("../storage/secret.zig");
+const hal_rng = @import("../hal/rng.zig");
 const net = @import("stack.zig");
 
 const log = std.log.scoped(.wifi);
@@ -268,7 +270,13 @@ fn loadFromNvs(ssid_buf: *[33]u8, pass_buf: *[65]u8) ?Creds {
     if (s_len == 0) return null;
     ssid_buf[s_len] = 0;
 
-    const p_len = kv.get("wifi_pass", pass_buf[0..64]) orelse 0;
+    var raw_pass: [64 + secret.overhead]u8 = undefined;
+    var p_len: usize = 0;
+    if (kv.get("wifi_pass", &raw_pass)) |rn| {
+        if (secret.openOrLegacy("wifi_pass", raw_pass[0..rn], pass_buf[0..64])) |pt| {
+            p_len = pt.len;
+        } else |_| {}
+    }
     pass_buf[p_len] = 0;
     return .{
         .ssid = ssid_buf[0..s_len],
@@ -278,5 +286,13 @@ fn loadFromNvs(ssid_buf: *[33]u8, pass_buf: *[65]u8) ?Creds {
 
 fn saveToNvs(ssid: []const u8, password: []const u8) !void {
     try kv.set("wifi_ssid", ssid);
-    try kv.set("wifi_pass", password);
+    if (password.len == 0) {
+        kv.delete("wifi_pass") catch {};
+        return;
+    }
+    var enc: [64 + secret.overhead]u8 = undefined;
+    var nonce: [12]u8 = undefined;
+    hal_rng.fillBytes(&nonce);
+    const sealed = try secret.seal("wifi_pass", password, nonce, &enc);
+    try kv.set("wifi_pass", sealed);
 }

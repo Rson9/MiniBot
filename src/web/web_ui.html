@@ -485,6 +485,7 @@ function tip(msg){
 async function post(url, obj){
   if(IS_PREVIEW) return mockPost(url, obj);
   const r = await fetch(url, {method:'POST', body:new URLSearchParams(obj)});
+  if(r.status === 401 && url !== '/api/login'){ showPinModal(); return {ok:false}; }
   return r.json();
 }
 function mockPost(url, o){
@@ -641,9 +642,39 @@ async function freset(){ if(!confirm('确定恢复出厂？'))return; const d=aw
 
 function fmtUp(s){ const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),sec=s%60; return h>0?(h+'时'+m+'分'):(m+'分'+sec+'秒'); }
 
+function showPinModal(){
+  if(document.getElementById('pin_modal')) return;
+  const el = document.createElement('div');
+  el.id = 'pin_modal'; el.className = 'modal show';
+  el.innerHTML = `<div class="sheet"><h3>输入设备 PIN</h3>`
+    + `<div style="font-size:13px;color:var(--sub);margin-bottom:12px">首次启动可在串口日志或蓝牙配网状态中查看 6 位 PIN</div>`
+    + `<input class="inp" id="pin_inp" type="password" inputmode="numeric" placeholder="6 位 PIN" onkeydown="if(event.key==='Enter')submitPin()">`
+    + `<div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn" onclick="submitPin()">解锁</button></div></div>`;
+  document.body.appendChild(el);
+  setTimeout(()=>{ const i=document.getElementById('pin_inp'); if(i) i.focus(); }, 80);
+}
+async function submitPin(){
+  const inp = document.getElementById('pin_inp');
+  const d = await post('/api/login', {pin: (inp ? inp.value : '').trim()});
+  if(d.ok){
+    const m = document.getElementById('pin_modal');
+    if(m) m.remove();
+    tip('已解锁');
+    refresh();
+  } else {
+    tip(d.msg || 'PIN 不正确');
+  }
+}
+
 async function refresh(){
   try{
-    const d = IS_PREVIEW ? mockState : await (await fetch('/api/status')).json();
+    let d;
+    if(IS_PREVIEW){ d = mockState; }
+    else {
+      const r = await fetch('/api/status');
+      if(r.status === 401){ showPinModal(); return; }
+      d = await r.json();
+    }
     cur = d;
     const ok = d.wifi === 'connected';
     st_dot.className = 'dot' + (ok ? '' : ' warn');

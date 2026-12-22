@@ -107,6 +107,8 @@ pub fn init(mac: [6]u8, got_ip_cb: *const fn (ip: [4]u8) void) !void {
         g_tcp.attachRxBuffers(try alloc.alloc(u8, tcp.max_conns * tcp_rx_per_conn), tcp_rx_per_conn);
         g_tcp.attachOooBuffers(try alloc.alloc(u8, tcp.max_conns * tcp_ooo.bytes_per_conn));
         g_tcp.tx_fn = tcpTxCallback;
+        g_tcp.isn_fn = hal_rng.nextU32;
+        g_tcp.next_ephemeral = 49152 + @as(u16, @truncate(randU32() % 15000));
         try os.spawnPinned(netTask, "zig_net", 8192, 4, .core0);
     }
     g_started = true;

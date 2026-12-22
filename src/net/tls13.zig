@@ -21,6 +21,68 @@ const CipherSuite = wire.CipherSuite;
 
 pub const max_record_len: usize = 16384 + 256;
 
+/// 流式解析 RFC 8446 Certificate (type 11) 并计算叶证书 DER 的 SHA-256 指纹（零额外缓冲）
+const LeafCertHasher = struct {
+    stage: enum { ctx_len, ctx_skip, list_len, cert_len, cert_body, done } = .ctx_len,
+    rem: usize = 0,
+    acc: u32 = 0,
+    hasher: Sha256 = Sha256.init(.{}),
+    digest: [32]u8 = @splat(0),
+
+    fn feed(self: *LeafCertHasher, data: []const u8) void {
+        var i: usize = 0;
+        while (i < data.len and self.stage != .done) {
+            switch (self.stage) {
+                .ctx_len => {
+                    self.rem = data[i];
+                    i += 1;
+                    self.stage = if (self.rem > 0) .ctx_skip else .list_len;
+                    if (self.stage == .list_len) self.rem = 3;
+                },
+                .ctx_skip => {
+                    const skip = @min(self.rem, data.len - i);
+                    i += skip;
+                    self.rem -= skip;
+                    if (self.rem == 0) {
+                        self.stage = .list_len;
+                        self.rem = 3;
+                    }
+                },
+                .list_len => {
+                    const skip = @min(self.rem, data.len - i);
+                    i += skip;
+                    self.rem -= skip;
+                    if (self.rem == 0) {
+                        self.stage = .cert_len;
+                        self.rem = 3;
+                        self.acc = 0;
+                    }
+                },
+                .cert_len => {
+                    self.acc = (self.acc << 8) | data[i];
+                    i += 1;
+                    self.rem -= 1;
+                    if (self.rem == 0) {
+                        self.rem = @intCast(self.acc);
+                        self.stage = if (self.rem > 0) .cert_body else .done;
+                    }
+                },
+                .cert_body => {
+                    const take = @min(self.rem, data.len - i);
+                    self.hasher.update(data[i .. i + take]);
+                    i += take;
+                    self.rem -= take;
+                    if (self.rem == 0) {
+                        self.hasher.final(&self.digest);
+                        self.stage = .done;
+                    }
+                },
+                .done => break,
+            }
+        }
+    }
+};
+
 const TrafficKeys = struct {
     suite: CipherSuite = .aes_128_gcm_sha256,
     key: [32]u8 = @splat(0), // AES-128 用前 16B，ChaCha20 用全部 32B
@@ -146,14 +208,29 @@ pub const Client = struct {
     // 当前解密后的明文剩余区间 (rec_buf[plain_pos..plain_end])
     plain_pos: usize = 0,
     plain_end: usize = 0,
+    // 服务端叶证书 DER 的 SHA-256 指纹（供日志展示与 Pinning 校验）
+    server_cert_sha256: [32]u8 = @splat(0),
+    has_server_cert: bool = false,
 
     pub fn init(
+        input: *Reader,
+        output: *Writer,
+        host: []const u8,
+        entropy: *const [96]u8,
+        rec_buf: []u8,
+        tx_buf: []u8,
+    ) !Client {
+        return initWithPin(input, output, host, entropy, rec_buf, tx_buf, null);
+    }
+
+    pub fn initWithPin(
         input: *Reader,
         output: *Writer,
         host: []const u8,
         entropy: *const [96]u8, // [0..32] client_random, [32..64] session_id, [64..96] x25519 seed
         rec_buf: []u8,
         tx_buf: []u8,
+        expected_cert_sha256: ?[32]u8,
     ) !Client {
         if (rec_buf.len < max_record_len or tx_buf.len < max_record_len) return error.BufferTooSmall;
 
@@ -225,6 +302,7 @@ pub const Client = struct {
         var fin_buf: [32]u8 = undefined;
         var fin_filled: usize = 0;
         var th_before_fin: [32]u8 = undefined;
+        var cert_hasher: LeafCertHasher = .{};
 
         while (!server_finished_ok) {
             const rec = try wire.readRawRecord(input, rec_buf);
@@ -262,7 +340,9 @@ pub const Client = struct {
                 const take = @min(hs_rem, dec.data.len - off);
                 const chunk = dec.data[off .. off + take];
                 transcript.update(chunk);
-                if (cur_msg_type == 20) {
+                if (cur_msg_type == 11) {
+                    cert_hasher.feed(chunk);
+                } else if (cur_msg_type == 20) {
                     @memcpy(fin_buf[fin_filled .. fin_filled + take], chunk);
                     fin_filled += take;
                 }
@@ -277,6 +357,13 @@ pub const Client = struct {
                     }
                     server_finished_ok = true;
                 }
+            }
+        }
+
+        // 4.5 可选证书指纹 Pinning 校验（在发送任何应用层 Token 前阻断 MITM）
+        if (expected_cert_sha256) |pin| {
+            if (cert_hasher.stage != .done or !crypto.timing_safe.eql([32]u8, cert_hasher.digest, pin)) {
+                return error.TlsCertPinMismatch;
             }
         }
 
@@ -308,6 +395,8 @@ pub const Client = struct {
             .write_keys = deriveTrafficKeys(suite, c_ap_traffic),
             .rec_buf = rec_buf,
             .tx_buf = tx_buf,
+            .server_cert_sha256 = cert_hasher.digest,
+            .has_server_cert = cert_hasher.stage == .done,
         };
     }
 

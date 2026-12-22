@@ -8,7 +8,9 @@
 
 const std = @import("std");
 const hal_sys = @import("../hal/sys.zig");
+const hal_rng = @import("../hal/rng.zig");
 const kv = @import("kv.zig");
+const secret = @import("secret.zig");
 const ir = @import("../drivers/ir.zig");
 const kws = @import("../audio/kws.zig");
 
@@ -38,12 +40,22 @@ pub const Settings = struct {
     server_url_len: usize = 0,
     server_token: [160]u8 = @splat(0),
     server_token_len: usize = 0,
+    web_pin: [16]u8 = @splat(0),
+    web_pin_len: usize = 0,
+    tls_cert_sha256: [32]u8 = @splat(0),
+    tls_pin_enabled: bool = false,
 
     pub fn serverUrl(self: *const Settings) []const u8 {
         return self.server_url[0..self.server_url_len];
     }
     pub fn serverToken(self: *const Settings) []const u8 {
         return self.server_token[0..self.server_token_len];
+    }
+    pub fn webPin(self: *const Settings) []const u8 {
+        return self.web_pin[0..self.web_pin_len];
+    }
+    pub fn tlsCertPin(self: *const Settings) ?[32]u8 {
+        return if (self.tls_pin_enabled) self.tls_cert_sha256 else null;
     }
 };
 
@@ -104,7 +116,17 @@ pub fn loadAll() void {
     }
 
     loadStr("srv_url", &settings.server_url, &settings.server_url_len);
-    loadStr("srv_tok", &settings.server_token, &settings.server_token_len);
+    loadSecretStr("srv_tok", &settings.server_token, &settings.server_token_len);
+    loadSecretStr("web_pin", &settings.web_pin, &settings.web_pin_len);
+    if (settings.web_pin_len < 4) {
+        const code = hal_rng.nextU32() % 1_000_000;
+        const pin = std.fmt.bufPrint(&settings.web_pin, "{d:0>6}", .{code}) catch "123456";
+        settings.web_pin_len = pin.len;
+        saveSecretStr("web_pin", pin) catch {};
+    }
+    if (kv.get("tls_pin", &settings.tls_cert_sha256)) |plen| {
+        settings.tls_pin_enabled = (plen == 32);
+    }
 
     for (0..max_ir_slots) |idx| {
         const key = [5]u8{ 'i', 'r', '_', 's', @intCast('0' + idx) };
@@ -129,12 +151,14 @@ pub fn loadAll() void {
     }
     if (wloaded > 0) log.info("已加载 {d} 条离线自定义唤醒词模板", .{wloaded});
 
-    log.info("配置就绪: BLE={s}, 亮度={d}%, 音量={d}%, 协议={s}({s})", .{
+    log.info("配置就绪: BLE={s}, 亮度={d}%, 音量={d}%, 协议={s}({s}), TLS_Pin={s}, Web_PIN={s}", .{
         if (settings.ble_enabled) "开" else "关",
         settings.brightness,
         settings.volume,
         @tagName(settings.server_proto),
         @tagName(settings.realtime_mode),
+        if (settings.tls_pin_enabled) "开" else "关",
+        settings.webPin(),
     });
 }
 
@@ -163,8 +187,58 @@ pub fn saveServer(proto: ServerProto, rt_mode: RealtimeMode, url: ?[]const u8, t
 
     try saveBasic();
     try kv.set("srv_url", settings.serverUrl());
-    try kv.set("srv_tok", settings.serverToken());
+    try saveSecretStr("srv_tok", settings.serverToken());
     log.info("服务配置已保存: proto={s}, mode={s}, url={s}", .{ @tagName(proto), @tagName(rt_mode), settings.serverUrl() });
+}
+
+/// 保存或清空 TLS 叶证书 SHA-256 指纹 Pinning（64 位十六进制，传空字符串关闭）
+pub fn saveTlsPin(hex: []const u8) !void {
+    const trimmed = std.mem.trim(u8, hex, " \r\n\t");
+    if (trimmed.len == 0) {
+        settings.tls_pin_enabled = false;
+        @memset(&settings.tls_cert_sha256, 0);
+        kv.delete("tls_pin") catch {};
+        return;
+    }
+    const digest = secret.parseHexSha256(trimmed) orelse return error.InvalidCertFingerprint;
+    settings.tls_cert_sha256 = digest;
+    settings.tls_pin_enabled = true;
+    try kv.set("tls_pin", &digest);
+}
+
+/// 修改 Web 控制台访问 PIN（4~16 位可见 ASCII）
+pub fn saveWebPin(pin: []const u8) !void {
+    if (pin.len < 4 or pin.len > settings.web_pin.len) return error.InvalidPin;
+    for (pin) |ch| {
+        if (ch < 0x21 or ch > 0x7E) return error.InvalidPin;
+    }
+    copyField(&settings.web_pin, &settings.web_pin_len, pin);
+    try saveSecretStr("web_pin", pin);
+}
+
+fn loadSecretStr(key: []const u8, out: []u8, out_len: *usize) void {
+    var raw: [200]u8 = undefined;
+    const n = kv.get(key, &raw) orelse {
+        out_len.* = 0;
+        return;
+    };
+    const pt = secret.openOrLegacy(key, raw[0..n], out) catch {
+        out_len.* = 0;
+        return;
+    };
+    out_len.* = pt.len;
+}
+
+fn saveSecretStr(key: []const u8, val: []const u8) !void {
+    if (val.len == 0) {
+        kv.delete(key) catch {};
+        return;
+    }
+    var enc: [200]u8 = undefined;
+    var nonce: [12]u8 = undefined;
+    hal_rng.fillBytes(&nonce);
+    const sealed = try secret.seal(key, val, nonce, &enc);
+    try kv.set(key, sealed);
 }
 
 /// 保存红外学习到的原始波形到指定槽位 (0..7)

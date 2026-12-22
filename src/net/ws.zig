@@ -7,6 +7,7 @@ const tls13 = @import("tls13.zig");
 const net = @import("stack.zig");
 const frame = @import("ws_frame.zig");
 const hal_rng = @import("../hal/rng.zig");
+const config = @import("../storage/config.zig");
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
@@ -195,10 +196,19 @@ pub const WsClient = struct {
             var entropy: [96]u8 = undefined;
             hal_rng.fillBytes(&entropy);
 
-            const tc = tls13.Client.init(&self.tcp.reader, &self.tcp.writer, host, &entropy, tls_rec_buf, tls_tx_buf) catch |err| {
+            const pin = config.settings.tlsCertPin();
+            const tc = tls13.Client.initWithPin(&self.tcp.reader, &self.tcp.writer, host, &entropy, tls_rec_buf, tls_tx_buf, pin) catch |err| {
                 log.warn("Zig TLS 1.3 握手失败 ({s}): {s}", .{ host, @errorName(err) });
                 return err;
             };
+            if (tc.has_server_cert) {
+                log.info("TLS 1.3 已连 ({s}, pin={s}) 证书指纹前8B: {x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}...", .{
+                    @tagName(tc.write_keys.suite),
+                    if (pin != null) "已校验" else "未绑定",
+                    tc.server_cert_sha256[0], tc.server_cert_sha256[1], tc.server_cert_sha256[2], tc.server_cert_sha256[3],
+                    tc.server_cert_sha256[4], tc.server_cert_sha256[5], tc.server_cert_sha256[6], tc.server_cert_sha256[7],
+                });
+            }
             self.tls_stream = TlsStream.init(tc, tls_io_r, tls_io_w);
         }
 

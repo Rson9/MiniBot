@@ -41,6 +41,13 @@ pub fn handleJson(json: []const u8) ProvisionAction {
         voice.requestReconnect();
     }
 
+    var pin_buf: [100]u8 = undefined;
+    if (extractJsonStr(json, "cert_sha256", &pin_buf)) |hex| {
+        config.saveTlsPin(hex) catch |err| {
+            log.warn("BLE 证书指纹格式错误: {s}", .{@errorName(err)});
+        };
+    }
+
     var ssid_buf: [33]u8 = undefined;
     var pass_buf: [65]u8 = undefined;
     if (extractJsonStr(json, "ssid", &ssid_buf)) |ssid| {
@@ -81,10 +88,11 @@ pub fn formatStatusJson(provisioning: bool, out: []u8) []const u8 {
     const clean_ssid = escapeJsonStr(&esc_ssid, wifi.getCurrentSsid());
     const st_str = @tagName(wifi.getState());
 
+    const pin_str = if (provisioning) config.settings.webPin() else "";
     if (ip.len > 0) {
         return std.fmt.bufPrint(
             out,
-            "{{\"state\":\"{s}\",\"prov\":{s},\"ip\":\"{s}\",\"host\":\"minibot.local\",\"ssid\":\"{s}\",\"mac\":\"{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\",\"url\":\"http://minibot.local/\",\"voice\":{s}}}",
+            "{{\"state\":\"{s}\",\"prov\":{s},\"ip\":\"{s}\",\"host\":\"minibot.local\",\"ssid\":\"{s}\",\"mac\":\"{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\",\"url\":\"http://minibot.local/\",\"web_pin\":\"{s}\",\"voice\":{s}}}",
             .{
                 st_str,
                 if (provisioning) "true" else "false",
@@ -96,13 +104,14 @@ pub fn formatStatusJson(provisioning: bool, out: []u8) []const u8 {
                 mac[3],
                 mac[4],
                 mac[5],
+                pin_str,
                 if (voice.isConnected()) "true" else "false",
             },
         ) catch "{}";
     }
     return std.fmt.bufPrint(
         out,
-        "{{\"state\":\"{s}\",\"prov\":{s},\"ip\":\"\",\"host\":\"minibot.local\",\"ssid\":\"{s}\",\"mac\":\"{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\",\"voice\":false}}",
+        "{{\"state\":\"{s}\",\"prov\":{s},\"ip\":\"\",\"host\":\"minibot.local\",\"ssid\":\"{s}\",\"mac\":\"{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\",\"web_pin\":\"{s}\",\"voice\":false}}",
         .{
             st_str,
             if (provisioning) "true" else "false",
@@ -113,6 +122,7 @@ pub fn formatStatusJson(provisioning: bool, out: []u8) []const u8 {
             mac[3],
             mac[4],
             mac[5],
+            pin_str,
         },
     ) catch "{}";
 }

@@ -8,24 +8,26 @@
 //!   5. 系统维护 (实时内存/运行时间、一键重启、恢复出厂设置)
 
 const std = @import("std");
-const sys = @import("../idf_min.zig");
-const hal_sys = @import("../hal/sys.zig");
 const os = @import("../os.zig");
 const wifi = @import("../net/wifi.zig");
 const ble = @import("../net/ble.zig");
 const voice = @import("../voice/client.zig");
-const kws_cnn = @import("../audio/kws_cnn.zig");
 const config = @import("../storage/config.zig");
 const pet_face = @import("../ui/pet_face.zig");
 const net = @import("../net/stack.zig");
 const util = @import("util.zig");
+const auth = @import("auth.zig");
+const status_json = @import("status.zig");
 
 const appendSlice = util.appendSlice;
 const appendFmt = util.appendFmt;
 const appendJsonEscaped = util.appendJsonEscaped;
 const sendResponse = util.sendResponse;
+const sendResponseWithHeaders = util.sendResponseWithHeaders;
 const extractFormField = util.extractFormField;
 const parseMood = util.parseMood;
+
+var login_limiter: auth.RateLimiter = .{};
 
 const log = std.log.scoped(.web);
 
@@ -71,10 +73,6 @@ var last_reset_reason: i32 = 0;
 
 pub fn setResetReason(r: i32) void {
     @atomicStore(i32, &last_reset_reason, r, .release);
-}
-
-pub fn resetReasonName(r: i32) []const u8 {
-    return hal_sys.resetReasonName(r);
 }
 
 pub fn setCurrentMood(m: pet_face.Mood) void {
@@ -205,8 +203,41 @@ fn handleHttpClient(fd: usize, buf: []u8) void {
         return;
     }
 
+    // 登录接口：校验 PIN 并下发 HttpOnly Cookie（带防暴力破解 10 秒锁定）
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/login")) {
+        const now = os.nowMs();
+        if (login_limiter.isLocked(now)) {
+            sendResponse(fd, "429 Too Many Requests", "application/json", "{\"ok\":false,\"msg\":\"尝试过多，请 10 秒后再试\"}");
+            return;
+        }
+        var p_buf: [24]u8 = undefined;
+        const pin = extractFormField(body, "pin", &p_buf) orelse "";
+        if (!auth.verifyPin(pin, config.settings.webPin())) {
+            login_limiter.recordFailure(now);
+            sendResponse(fd, "401 Unauthorized", "application/json", "{\"ok\":false,\"auth_required\":true,\"msg\":\"PIN 不正确\"}");
+            return;
+        }
+        login_limiter.recordSuccess();
+        var cookie_buf: [96]u8 = undefined;
+        const cookie_hdr = std.fmt.bufPrint(&cookie_buf, "Set-Cookie: mb_pin={s}; Path=/; HttpOnly; SameSite=Strict\r\n", .{pin}) catch "";
+        sendResponseWithHeaders(fd, "200 OK", "application/json", cookie_hdr, "{\"ok\":true}");
+        return;
+    }
+
+    // 除首页与 /api/login 外，所有 /api/* 均强制校验 PIN
+    if (std.mem.startsWith(u8, path, "/api/") and !auth.isAuthorized(req, config.settings.webPin())) {
+        sendResponse(fd, "401 Unauthorized", "application/json", "{\"ok\":false,\"auth_required\":true}");
+        return;
+    }
+
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/api/status")) {
-        const json = buildStatusJson(&http_json_buf);
+        const json = status_json.buildStatusJson(
+            &http_json_buf,
+            @atomicLoad(u8, &current_mood_raw, .acquire),
+            @atomicLoad(u32, &uptime_seconds, .acquire),
+            @atomicLoad(i32, &last_reset_reason, .acquire),
+            @atomicLoad(i8, &learning_active_slot, .acquire),
+        );
         sendResponse(fd, "200 OK", "application/json", json);
         return;
     }
@@ -404,8 +435,28 @@ fn handleHttpClient(fd: usize, buf: []u8) void {
                 sendResponse(fd, "500 Internal Server Error", "application/json", "{\"ok\":false}");
                 return;
             };
+            var pin_buf: [100]u8 = undefined;
+            if (extractFormField(body, "cert_sha256", &pin_buf)) |hex| {
+                config.saveTlsPin(hex) catch {
+                    sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"证书 SHA-256 指纹格式错误\"}");
+                    return;
+                };
+            }
             voice.requestReconnect();
             sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/pin")) {
+            var np_buf: [24]u8 = undefined;
+            const new_pin = extractFormField(body, "pin", &np_buf) orelse "";
+            config.saveWebPin(new_pin) catch {
+                sendResponse(fd, "400 Bad Request", "application/json", "{\"ok\":false,\"msg\":\"PIN 须为 4~16 位可见字符\"}");
+                return;
+            };
+            var cookie_buf: [96]u8 = undefined;
+            const cookie_hdr = std.fmt.bufPrint(&cookie_buf, "Set-Cookie: mb_pin={s}; Path=/; HttpOnly; SameSite=Strict\r\n", .{new_pin}) catch "";
+            sendResponseWithHeaders(fd, "200 OK", "application/json", cookie_hdr, "{\"ok\":true}");
             return;
         }
 
@@ -436,63 +487,6 @@ fn handleHttpClient(fd: usize, buf: []u8) void {
     }
 
     sendResponse(fd, "404 Not Found", "text/plain", "Not Found");
-}
-
-fn buildStatusJson(out: []u8) []const u8 {
-    var pos: usize = 0;
-    const mood_enum = std.enums.fromInt(pet_face.Mood, @atomicLoad(u8, &current_mood_raw, .acquire)) orelse .idle;
-    const heap_kb = sys.esp_get_free_heap_size() / 1024;
-    const up_s = @atomicLoad(u32, &uptime_seconds, .acquire);
-    const rst_r = @atomicLoad(i32, &last_reset_reason, .acquire);
-    const learn_slot = @atomicLoad(i8, &learning_active_slot, .acquire);
-
-    appendFmt(out, &pos, "{{\"wifi\":\"{s}\",\"reset\":\"{s}\",\"ssid\":\"", .{ @tagName(wifi.getState()), resetReasonName(rst_r) });
-    appendJsonEscaped(out, &pos, wifi.getCurrentSsid());
-    appendFmt(out, &pos, "\",\"ip\":\"{s}\",\"host\":\"minibot.local\",\"ble\":{s},\"brightness\":{d},\"volume\":{d},\"mood\":\"{s}\",\"heap_kb\":{d},\"uptime_s\":{d},\"ir_learning\":{d},\"server_proto\":{d},\"realtime_mode\":{d},\"server_url\":\"", .{
-        wifi.getIpStr(),
-        if (ble.isEnabled()) "true" else "false",
-        config.settings.brightness,
-        config.settings.volume,
-        @tagName(mood_enum),
-        heap_kb,
-        up_s,
-        learn_slot,
-        @backingInt(config.settings.server_proto),
-        @backingInt(config.settings.realtime_mode),
-    });
-    appendJsonEscaped(out, &pos, config.settings.serverUrl());
-    appendFmt(out, &pos, "\",\"server_has_token\":{s},\"voice_connected\":{s},\"wake_count\":{d},\"wake_enrolling\":{d},\"wake_builtin\":{s},\"ir_slots\":[", .{
-        if (config.settings.server_token_len > 0) "true" else "false",
-        if (voice.isConnected()) "true" else "false",
-        config.wakeTemplateCount(),
-        voice.getEnrollStep(),
-        if (kws_cnn.isBuiltinReady()) "true" else "false",
-    });
-
-    for (0..config.max_ir_slots) |i| {
-        if (i > 0) appendSlice(out, &pos, ",");
-        const slot = &config.ir_slots[i];
-        appendFmt(out, &pos, "{{\"id\":{d},\"used\":{s},\"syms\":{d},\"name\":\"", .{
-            i,
-            if (slot.used != 0) "true" else "false",
-            slot.sym_count,
-        });
-        appendJsonEscaped(out, &pos, slot.nameSlice());
-        appendSlice(out, &pos, "\"}");
-    }
-    appendSlice(out, &pos, "],\"ir_devices\":[");
-    var first_dev = true;
-    for (0..config.max_ir_devices) |i| {
-        const dev = &config.ir_devices[i];
-        if (dev.used == 0) continue;
-        if (!first_dev) appendSlice(out, &pos, ",");
-        first_dev = false;
-        appendFmt(out, &pos, "{{\"id\":{d},\"kind\":{d},\"brand\":{d},\"name\":\"", .{ i, dev.kind, dev.brand });
-        appendJsonEscaped(out, &pos, dev.nameSlice());
-        appendSlice(out, &pos, "\"}");
-    }
-    appendSlice(out, &pos, "]}");
-    return out[0..pos];
 }
 
 // ======================== 编译期嵌入单页控制台 HTML ========================

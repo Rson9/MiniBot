@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const sys = @import("../idf_min.zig");
+const os = @import("../os.zig");
 const wifi = @import("wifi.zig");
 const prov = @import("ble_prov.zig");
 const pet_face = @import("../ui/pet_face.zig");
@@ -167,7 +168,9 @@ var own_addr_type: u8 = 0;
 var hs_synced: bool = false;
 var stack_active: bool = false;
 var ble_enabled: bool = false;
+const prov_window_ms: u32 = 180_000; // 商业级安全策略：BLE 配网窗口默认 3 分钟自动关闭
 var provisioning_mode: bool = false;
+var prov_start_ms: u32 = 0;
 var active_conn_handle: u16 = BLE_HS_CONN_HANDLE_NONE;
 var status_val_handle: u16 = 0;
 var pending_mood_raw: u8 = 0xFF;
@@ -213,8 +216,9 @@ pub fn init(enabled: bool) !void {
     try startStack();
 }
 
-/// 商业同款配网入口：启动高速可发现 BLE 广播 (100ms 间隔)，方便手机/浏览器秒连配网
+/// 商业同款配网入口：启动高速可发现 BLE 广播 (100ms 间隔，3 分钟无连接自动关闭)
 pub fn enterProvisioning() void {
+    @atomicStore(u32, &prov_start_ms, os.nowMs(), .release);
     @atomicStore(bool, &provisioning_mode, true, .release);
     setEnabled(true);
 }
@@ -262,8 +266,15 @@ pub fn takePendingMood() ?pet_face.Mood {
     return std.enums.fromInt(pet_face.Mood, raw);
 }
 
-/// 主循环调用：处理 BLE 发来的异步 Wi-Fi 扫描与状态推送请求（绝不阻塞 NimBLE 回调线程）
+/// 主循环调用：处理 BLE 发来的异步 Wi-Fi 扫描与状态推送请求，以及 3 分钟配网窗口超时自动关闭
 pub fn pollTasks() void {
+    if (isProvisioning() and @atomicLoad(u16, &active_conn_handle, .acquire) == BLE_HS_CONN_HANDLE_NONE) {
+        const start = @atomicLoad(u32, &prov_start_ms, .acquire);
+        if ((os.nowMs() -% start) >= prov_window_ms) {
+            log.info("BLE 配网 3 分钟超时未连接，自动关闭广播", .{});
+            exitProvisioning(false);
+        }
+    }
     if (@atomicRmw(bool, &pending_status_notify, .Xchg, false, .acq_rel)) {
         notifyStatus();
     }
@@ -401,6 +412,11 @@ fn onGapEvent(event: *BleGapEvent, _: ?*anyopaque) callconv(.c) c_int {
 
 fn onWifiProvisionAccess(_: u16, _: u16, ctxt: *BleGattAccessCtxt, _: ?*anyopaque) callconv(.c) c_int {
     if (ctxt.op != BLE_GATT_ACCESS_OP_WRITE_CHR) return 0;
+    // 安全门控：已联网且非配网窗口时，拒绝未授权 BLE 写入配置
+    if (!isProvisioning() and wifi.getState() != .unconfigured) {
+        log.warn("拒绝非配网窗口的 BLE 配置写入", .{});
+        return 1;
+    }
     const om = ctxt.om orelse return 0;
 
     var buf: [512]u8 = undefined;
