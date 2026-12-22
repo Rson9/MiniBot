@@ -16,43 +16,9 @@ const voice = @import("voice.zig");
 const kws_cnn = @import("kws_cnn.zig");
 const config = @import("config.zig");
 const pet_face = @import("pet_face.zig");
+const net = @import("net/stack.zig");
 
 const log = std.log.scoped(.web);
-
-// ======================== lwIP Socket ABI ========================
-
-const AF_INET: c_int = 2;
-const SOCK_STREAM: c_int = 1;
-const SOL_SOCKET: c_int = 0xfff;
-const SO_REUSEADDR: c_int = 0x0004;
-const SO_SNDTIMEO: c_int = 0x1005;
-const SO_RCVTIMEO: c_int = 0x1006;
-
-const Timeval = extern struct {
-    tv_sec: i64 = 2,
-    tv_usec: i32 = 0,
-};
-
-const SockAddrIn = extern struct {
-    sin_len: u8 = 16,
-    sin_family: u8 = AF_INET,
-    sin_port: u16 = 0,
-    sin_addr: u32 = 0,
-    sin_zero: [8]u8 = @splat(0),
-};
-
-extern fn lwip_socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
-extern fn lwip_setsockopt(s: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
-extern fn lwip_bind(s: c_int, name: *const SockAddrIn, namelen: u32) c_int;
-extern fn lwip_listen(s: c_int, backlog: c_int) c_int;
-extern fn lwip_accept(s: c_int, addr: ?*SockAddrIn, addrlen: ?*u32) c_int;
-extern fn lwip_recv(s: c_int, mem: [*]u8, len: usize, flags: c_int) isize;
-extern fn lwip_send(s: c_int, data: [*]const u8, size: usize, flags: c_int) isize;
-extern fn lwip_close(s: c_int) c_int;
-
-inline fn htons(v: u16) u16 {
-    return @byteSwap(v);
-}
 
 // ======================== 与主循环的原子指令队列 ========================
 
@@ -216,41 +182,20 @@ var http_scan_aps: [12]wifi.ScannedAp = undefined;
 // ======================== HTTP 服务器任务 ========================
 
 fn httpServerTask(_: ?*anyopaque) callconv(.c) void {
-    const srv = lwip_socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) {
-        log.err("创建 HTTP socket 失败", .{});
-        return;
-    }
-
-    const opt: c_int = 1;
-    _ = lwip_setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, @sizeOf(c_int));
-
-    var addr = SockAddrIn{ .sin_port = htons(80), .sin_addr = 0 };
-    if (lwip_bind(srv, &addr, @sizeOf(SockAddrIn)) < 0 or lwip_listen(srv, 4) < 0) {
-        log.err("监听 HTTP 80 端口失败", .{});
-        _ = lwip_close(srv);
-        return;
-    }
-    log.info("HTTP :80 监听就绪", .{});
+    net.tcpListen(80);
+    log.info("HTTP :80 纯 Zig 监听就绪", .{});
 
     while (true) {
-        const client = lwip_accept(srv, null, null);
-        if (client < 0) {
-            idf.rtos.Task.delayMs(50);
-            continue;
-        }
-        const tv = Timeval{ .tv_sec = 2, .tv_usec = 0 };
-        _ = lwip_setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, @sizeOf(Timeval));
-        _ = lwip_setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, @sizeOf(Timeval));
+        const client = net.tcpAccept(80, 1000) orelse continue;
         handleHttpClient(client, &http_req_buf);
-        _ = lwip_close(client);
+        net.tcpClose(client);
     }
 }
 
-fn handleHttpClient(fd: c_int, buf: []u8) void {
-    const n = lwip_recv(fd, buf.ptr, buf.len - 1, 0);
-    if (n <= 0) return;
-    const req = buf[0..@intCast(n)];
+fn handleHttpClient(fd: usize, buf: []u8) void {
+    const n = net.tcpRecv(fd, buf[0 .. buf.len - 1], 2000) catch return;
+    if (n == 0) return;
+    const req = buf[0..n];
 
     const line_end = std.mem.indexOf(u8, req, "\r\n") orelse return;
     var parts = std.mem.tokenizeScalar(u8, req[0..line_end], ' ');
@@ -579,7 +524,7 @@ fn appendJsonEscaped(out: []u8, pos: *usize, s: []const u8) void {
     }
 }
 
-fn sendResponse(fd: c_int, status: []const u8, content_type: []const u8, body: []const u8) void {
+fn sendResponse(fd: usize, status: []const u8, content_type: []const u8, body: []const u8) void {
     var hdr_buf: [256]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
@@ -590,14 +535,8 @@ fn sendResponse(fd: c_int, status: []const u8, content_type: []const u8, body: [
     sendAll(fd, body);
 }
 
-fn sendAll(fd: c_int, data: []const u8) void {
-    var sent: usize = 0;
-    while (sent < data.len) {
-        const chunk = @min(data.len - sent, 1400);
-        const n = lwip_send(fd, data.ptr + sent, chunk, 0);
-        if (n <= 0) break;
-        sent += @intCast(n);
-    }
+fn sendAll(fd: usize, data: []const u8) void {
+    net.tcpSendAll(fd, data, 3000) catch {};
 }
 
 // ======================== 表单 URL 解码与解析 ========================

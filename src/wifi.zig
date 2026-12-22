@@ -7,6 +7,7 @@ const idf = @import("esp_idf");
 const sys = idf.sys;
 const board = @import("board.zig");
 const kv = @import("kv.zig");
+const net = @import("net/stack.zig");
 
 const log = std.log.scoped(.wifi);
 
@@ -164,12 +165,10 @@ pub fn scanNearby(out: []ScannedAp) !usize {
 fn ensureWifiDriverInit() !void {
     if (wifi_initialized) return;
 
-    try idf.err.espCheckError(sys.esp_netif_init());
     const loop_err = sys.esp_event_loop_create_default();
     if (loop_err != sys.ESP_OK and loop_err != sys.ESP_ERR_INVALID_STATE) {
         try idf.err.espCheckError(loop_err);
     }
-    _ = sys.esp_netif_create_default_wifi_sta();
 
     var init_cfg = sys.wifi_init_config_t{
         .osi_funcs = &sys.g_wifi_osi_funcs,
@@ -205,10 +204,14 @@ fn ensureWifiDriverInit() !void {
 
     try idf.err.espCheckError(sys.esp_wifi_init(&init_cfg));
     try idf.err.espCheckError(sys.esp_event_handler_register(sys.WIFI_EVENT, -1, wifiEventHandler, null));
-    try idf.err.espCheckError(sys.esp_event_handler_register(sys.IP_EVENT, -1, ipEventHandler, null));
     try idf.err.espCheckError(sys.esp_wifi_set_mode(sys.WIFI_MODE_STA));
     try idf.err.espCheckError(sys.esp_wifi_start());
     _ = sys.esp_wifi_set_ps(sys.WIFI_PS_NONE);
+
+    // 启动纯 Zig TCP/IP 协议栈，直接挂接 Wi-Fi L2 原始帧（彻底甩掉 LwIP / esp_netif）
+    var mac: [6]u8 = @splat(0);
+    _ = sys.esp_wifi_get_mac(sys.WIFI_IF_STA, &mac);
+    try net.init(mac, onGotIp);
 
     wifi_initialized = true;
 }
@@ -233,7 +236,11 @@ fn connectWith(ssid: []const u8, password: []const u8) !void {
 }
 
 fn wifiEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, _: ?*anyopaque) callconv(.c) void {
-    if (event_id == sys.WIFI_EVENT_STA_DISCONNECTED) {
+    if (event_id == sys.WIFI_EVENT_STA_CONNECTED) {
+        log.info("Wi-Fi L2 关联成功，启动纯 Zig DHCP 申请 IP...", .{});
+        net.onLinkUp();
+    } else if (event_id == sys.WIFI_EVENT_STA_DISCONNECTED) {
+        net.onLinkDown();
         if (getState() != .unconfigured) {
             @atomicStore(State, &state, .disconnected, .release);
             ip_len = 0;
@@ -243,23 +250,13 @@ fn wifiEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, _: ?
     }
 }
 
-fn ipEventHandler(_: ?*anyopaque, _: sys.esp_event_base_t, event_id: i32, event_data: ?*anyopaque) callconv(.c) void {
-    if (event_id == sys.IP_EVENT_STA_GOT_IP) {
-        if (event_data) |ptr| {
-            const ev: *const sys.ip_event_got_ip_t = @ptrCast(@alignCast(ptr));
-            const raw = ev.ip_info.ip.addr;
-            const b0: u8 = @truncate(raw);
-            const b1: u8 = @truncate(raw >> 8);
-            const b2: u8 = @truncate(raw >> 16);
-            const b3: u8 = @truncate(raw >> 24);
-            ip_bytes = .{ b0, b1, b2, b3 };
-            const formatted = std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{ b0, b1, b2, b3 }) catch "";
-            ip_len = formatted.len;
-            @atomicStore(State, &state, .connected, .release);
-            @atomicStore(bool, &just_connected_flag, true, .release);
-            log.info("Wi-Fi 已联网！Web 控制台: http://minibot.local/ (http://{s}/)", .{formatted});
-        }
-    }
+fn onGotIp(ip: [4]u8) void {
+    ip_bytes = ip;
+    const formatted = std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] }) catch "";
+    ip_len = formatted.len;
+    @atomicStore(State, &state, .connected, .release);
+    @atomicStore(bool, &just_connected_flag, true, .release);
+    log.info("Wi-Fi 已联网！Web 控制台: http://minibot.local/ (http://{s}/)", .{formatted});
 }
 
 const Creds = struct {

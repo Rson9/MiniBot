@@ -9,6 +9,28 @@ const builtin = @import("builtin");
 
 pub const hostname = "minibot";
 pub const fqdn = "minibot.local";
+pub const mdns_port: u16 = 5353;
+
+pub const ParsedQuery = struct {
+    txid: u16,
+    unicast: bool,
+};
+
+pub fn parseQuery(pkt: []const u8) ?ParsedQuery {
+    const m = matchQuery(pkt);
+    if (!m.matched) return null;
+    const txid = (@as(u16, pkt[0]) << 8) | pkt[1];
+    return .{ .txid = txid, .unicast = m.unicast_reply };
+}
+
+pub fn buildResponse(out: []u8, txid: u16, ip: [4]u8) usize {
+    var tmp: [41]u8 = undefined;
+    const slice = buildAResponse(ip, &tmp);
+    tmp[0] = @truncate(txid >> 8);
+    tmp[1] = @truncate(txid);
+    @memcpy(out[0..slice.len], slice);
+    return slice.len;
+}
 
 // ======================== RFC 6762 纯协议编解码（可本机 `zig test` 验证） ========================
 
@@ -120,137 +142,19 @@ pub fn buildAResponse(ip: [4]u8, out: *[41]u8) []const u8 {
     return out[0..41];
 }
 
-// ======================== ESP32-S3 lwIP 组播任务 ========================
+// ======================== 纯 Zig 协议栈直连入口 (零独立 Socket / 任务) ========================
 
 const is_esp = (builtin.os.tag == .freestanding);
 
-const AF_INET: c_int = 2;
-const SOCK_DGRAM: c_int = 2;
-const IPPROTO_IP: c_int = 0;
-const SOL_SOCKET: c_int = 0xfff;
-const SO_REUSEADDR: c_int = 0x0004;
-const SO_RCVTIMEO: c_int = 0x1006;
-const IP_ADD_MEMBERSHIP: c_int = 3;
-const IP_MULTICAST_TTL: c_int = 5;
-
-const Timeval = extern struct {
-    tv_sec: i64 = 0,
-    tv_usec: i32 = 500_000,
-};
-
-const SockAddrIn = extern struct {
-    sin_len: u8 = 16,
-    sin_family: u8 = AF_INET,
-    sin_port: u16 = 0,
-    sin_addr: u32 = 0,
-    sin_zero: [8]u8 = @splat(0),
-};
-
-const IpMreq = extern struct {
-    imr_multiaddr: u32,
-    imr_interface: u32,
-};
-
-var announce_bursts: u8 = 0;
-
 pub fn announce() void {
-    @atomicStore(u8, &announce_bursts, 2, .release);
+    if (!is_esp) return;
+    @import("net/stack.zig").sendMdnsAnnounce();
 }
 
 pub fn start() !void {
-    if (!is_esp) return;
-    const idf = @import("esp_idf");
-    _ = try idf.rtos.Task.create(mdnsTask, "zig_mdns", 4096, null, 3);
-    std.log.scoped(.mdns).info("纯 Zig mDNS 响应器已启动 (http://{s}/)", .{fqdn});
-}
-
-fn mdnsTask(_: ?*anyopaque) callconv(.c) void {
-    if (!is_esp) return;
-    const idf = @import("esp_idf");
-    const wifi = @import("wifi.zig");
-    const log = std.log.scoped(.mdns);
-
-    const ext = struct {
-        extern fn lwip_socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
-        extern fn lwip_setsockopt(s: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
-        extern fn lwip_bind(s: c_int, name: *const SockAddrIn, namelen: u32) c_int;
-        extern fn lwip_recvfrom(s: c_int, mem: [*]u8, len: usize, flags: c_int, from: ?*SockAddrIn, fromlen: ?*u32) isize;
-        extern fn lwip_sendto(s: c_int, data: [*]const u8, size: usize, flags: c_int, to: *const SockAddrIn, tolen: u32) isize;
-        extern fn lwip_close(s: c_int) c_int;
-    };
-
-    const sock = ext.lwip_socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) {
-        log.warn("创建 mDNS UDP socket 失败", .{});
-        return;
-    }
-    defer _ = ext.lwip_close(sock);
-
-    const opt_one: c_int = 1;
-    _ = ext.lwip_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt_one, @sizeOf(c_int));
-
-    const tv = Timeval{ .tv_sec = 0, .tv_usec = 500_000 };
-    _ = ext.lwip_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, @sizeOf(Timeval));
-
-    const ttl: u8 = 255;
-    _ = ext.lwip_setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, @sizeOf(u8));
-
-    var bind_addr = SockAddrIn{ .sin_port = @byteSwap(@as(u16, 5353)), .sin_addr = 0 };
-    if (ext.lwip_bind(sock, &bind_addr, @sizeOf(SockAddrIn)) < 0) {
-        log.warn("绑定 mDNS :5353 失败", .{});
-        return;
-    }
-
-    const mcast_addr: u32 = @bitCast([4]u8{ 224, 0, 0, 251 });
-    var mcast_dest = SockAddrIn{
-        .sin_port = @byteSwap(@as(u16, 5353)),
-        .sin_addr = mcast_addr,
-    };
-
-    var joined_mcast = false;
-    var rx_buf: [512]u8 = undefined;
-    var resp_buf: [41]u8 = undefined;
-    var from: SockAddrIn = .{};
-
-    while (true) {
-        const ip_opt = wifi.getIpBytes();
-        if (ip_opt == null) {
-            joined_mcast = false;
-            idf.rtos.Task.delayMs(300);
-            continue;
-        }
-        const ip = ip_opt.?;
-
-        if (!joined_mcast) {
-            const mreq = IpMreq{
-                .imr_multiaddr = mcast_addr,
-                .imr_interface = @bitCast(ip),
-            };
-            if (ext.lwip_setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, @sizeOf(IpMreq)) == 0) {
-                joined_mcast = true;
-                log.info("mDNS 已加入组播 224.0.0.251:5353 -> {s} ({d}.{d}.{d}.{d})", .{ fqdn, ip[0], ip[1], ip[2], ip[3] });
-            }
-        }
-
-        // 联网后主动发送两次 RFC 6762 无故通告，让局域网主机立刻缓存 minibot.local
-        const bursts = @atomicLoad(u8, &announce_bursts, .acquire);
-        if (bursts > 0) {
-            _ = @atomicRmw(u8, &announce_bursts, .Sub, 1, .acq_rel);
-            const pkt = buildAResponse(ip, &resp_buf);
-            _ = ext.lwip_sendto(sock, pkt.ptr, pkt.len, 0, &mcast_dest, @sizeOf(SockAddrIn));
-            if (bursts > 1) idf.rtos.Task.delayMs(250);
-        }
-
-        var from_len: u32 = @sizeOf(SockAddrIn);
-        const n = ext.lwip_recvfrom(sock, &rx_buf, rx_buf.len, 0, &from, &from_len);
-        if (n < 12) continue;
-
-        const m = matchQuery(rx_buf[0..@intCast(n)]);
-        if (!m.matched) continue;
-
-        const pkt = buildAResponse(ip, &resp_buf);
-        const dest = if (m.unicast_reply) &from else &mcast_dest;
-        _ = ext.lwip_sendto(sock, pkt.ptr, pkt.len, 0, dest, @sizeOf(SockAddrIn));
+    // mDNS UDP :5353 已直接集成在纯 Zig 网络协议栈 src/net/stack.zig 中，无需额外线程与 Socket
+    if (is_esp) {
+        std.log.scoped(.mdns).info("纯 Zig mDNS 响应器已就绪 (http://{s}/)", .{fqdn});
     }
 }
 

@@ -1,82 +1,37 @@
 //! 纯 Zig TLS 1.3 (src/tls13.zig) + RFC 6455 WebSocket 客户端
-//! 零 esp_transport / esp-tls / mbedTLS / 66KB 根证书包依赖：
-//!   - ws://  直连 lwIP BSD TCP Socket (TCP_NODELAY)
+//! 零 esp_transport / esp-tls / mbedTLS / LwIP 依赖：
+//!   - ws://  直连纯 Zig TCP/IP 协议栈 (src/net/stack.zig)
 //!   - wss:// 自研极简纯 Zig RFC 8446 TLS 1.3 (X25519 + AES-128-GCM / ChaCha20-Poly1305 + SNI + 硬件 TRNG)
 //!   - 完整 RFC 6455 帧重组（支持 FIN=0 分片、gorilla/websocket 0 字节 FIN=1 续帧、自动 PING/PONG）
 
 const std = @import("std");
 const builtin = @import("builtin");
 const tls13 = @import("tls13.zig");
+const net = @import("net/stack.zig");
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
 const log = std.log.scoped(.ws);
 
-// ======================== lwIP BSD Socket & TRNG C ABI ========================
-
 const is_esp = builtin.os.tag == .freestanding;
 
-const AF_INET: c_int = 2;
-const SOCK_STREAM: c_int = 1;
-const IPPROTO_TCP: c_int = 6;
-const TCP_NODELAY: c_int = 1;
-const SOL_SOCKET: c_int = 0xfff;
-const SO_SNDTIMEO: c_int = 0x1005;
-const SO_RCVTIMEO: c_int = 0x1006;
-const POLLIN: i16 = 0x1;
-const POLLERR: i16 = 0x4;
-const POLLNVAL: i16 = 0x8;
-const POLLHUP: i16 = 0x200;
-
-const TimeVal = extern struct {
-    tv_sec: c_long,
-    tv_usec: c_long,
-};
-
-const PollFd = extern struct {
-    fd: c_int,
-    events: i16,
-    revents: i16,
-};
-
-const AddrInfo = extern struct {
-    ai_flags: c_int = 0,
-    ai_family: c_int = 0,
-    ai_socktype: c_int = 0,
-    ai_protocol: c_int = 0,
-    ai_addrlen: u32 = 0,
-    ai_addr: ?*anyopaque = null,
-    ai_canonname: ?[*:0]u8 = null,
-    ai_next: ?*AddrInfo = null,
-};
-
-const lwip = if (is_esp) struct {
-    extern fn lwip_getaddrinfo(nodename: [*:0]const u8, servname: [*:0]const u8, hints: ?*const AddrInfo, res: *?*AddrInfo) c_int;
-    extern fn lwip_freeaddrinfo(ai: *AddrInfo) void;
-    extern fn lwip_socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
-    extern fn lwip_connect(s: c_int, name: *const anyopaque, namelen: u32) c_int;
-    extern fn lwip_setsockopt(s: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
-    extern fn lwip_recv(s: c_int, mem: [*]u8, len: usize, flags: c_int) isize;
-    extern fn lwip_send(s: c_int, dataptr: [*]const u8, size: usize, flags: c_int) isize;
-    extern fn lwip_poll(fds: [*]PollFd, nfds: u32, timeout: c_int) c_int;
-    extern fn lwip_close(s: c_int) c_int;
+const trng = if (is_esp) struct {
     extern fn esp_fill_random(buf: [*]u8, len: usize) void;
 } else struct {};
 
 fn fillRandom(buf: []u8) void {
     if (is_esp) {
-        lwip.esp_fill_random(buf.ptr, buf.len);
+        trng.esp_fill_random(buf.ptr, buf.len);
     } else {
-        // 本机单测使用确定性伪随机，无需系统熵
         var prng = std.Random.DefaultPrng.init(0x5A17_BEEF_1234_5678);
         prng.random().bytes(buf);
     }
 }
 
-// ======================== lwIP TCP Reader/Writer 适配器 ========================
+// ======================== 纯 Zig TCP Reader/Writer 适配器 ========================
 
 const TcpStream = struct {
-    sock: c_int,
+    handle: usize,
     reader: Reader,
     writer: Writer,
 
@@ -88,9 +43,9 @@ const TcpStream = struct {
         .drain = tcpDrain,
     };
 
-    fn init(sock: c_int, read_buf: []u8, write_buf: []u8) TcpStream {
+    fn init(handle: usize, read_buf: []u8, write_buf: []u8) TcpStream {
         return .{
-            .sock = sock,
+            .handle = handle,
             .reader = .{
                 .vtable = &reader_vtable,
                 .buffer = read_buf,
@@ -109,35 +64,28 @@ const TcpStream = struct {
         if (!is_esp) return error.EndOfStream;
         const self: *TcpStream = @fieldParentPtr("reader", r);
         const dest = limit.slice(try w.writableSliceGreedy(1));
-        const n = lwip.lwip_recv(self.sock, dest.ptr, dest.len, 0);
+        const n = net.tcpRecv(self.handle, dest, 3000) catch return error.ReadFailed;
         if (n == 0) return error.EndOfStream;
-        if (n < 0) return error.ReadFailed;
-        const got: usize = @intCast(n);
-        w.advance(got);
-        return got;
+        w.advance(n);
+        return n;
     }
 
-    fn sendAll(sock: c_int, data: []const u8) Writer.Error!void {
+    fn sendAll(handle: usize, data: []const u8) Writer.Error!void {
         if (!is_esp) return;
-        var sent: usize = 0;
-        while (sent < data.len) {
-            const n = lwip.lwip_send(sock, data.ptr + sent, data.len - sent, 0);
-            if (n <= 0) return error.WriteFailed;
-            sent += @intCast(n);
-        }
+        net.tcpSendAll(handle, data, 3000) catch return error.WriteFailed;
     }
 
     fn tcpDrain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const self: *TcpStream = @fieldParentPtr("writer", w);
         if (w.end > 0) {
-            try sendAll(self.sock, w.buffer[0..w.end]);
+            try sendAll(self.handle, w.buffer[0..w.end]);
             w.end = 0;
         }
         var total: usize = 0;
         if (data.len > 1) {
             for (data[0 .. data.len - 1]) |slice| {
                 if (slice.len > 0) {
-                    try sendAll(self.sock, slice);
+                    try sendAll(self.handle, slice);
                     total += slice.len;
                 }
             }
@@ -145,7 +93,7 @@ const TcpStream = struct {
         const pattern = data[data.len - 1];
         if (pattern.len > 0 and splat > 0) {
             for (0..splat) |_| {
-                try sendAll(self.sock, pattern);
+                try sendAll(self.handle, pattern);
                 total += pattern.len;
             }
         }
@@ -402,7 +350,7 @@ const TlsStream = struct {
 
 pub const WsClient = struct {
     alloc: std.mem.Allocator,
-    sock: c_int,
+    handle: usize,
     is_wss: bool,
     tcp: TcpStream,
     tls_stream: ?TlsStream = null,
@@ -424,40 +372,16 @@ pub const WsClient = struct {
     ) !*WsClient {
         if (!is_esp) return error.UnsupportedPlatform;
 
-        // 1. DNS 解析 + TCP 建连
-        var host_z: [128]u8 = @splat(0);
-        if (host.len >= host_z.len) return error.HostTooLong;
-        @memcpy(host_z[0..host.len], host);
-        var port_z: [8]u8 = @splat(0);
-        _ = std.fmt.bufPrint(&port_z, "{d}", .{port}) catch return error.InvalidPort;
-
-        const hints = AddrInfo{
-            .ai_family = AF_INET,
-            .ai_socktype = SOCK_STREAM,
+        // 1. 纯 Zig DNS 解析 + TCP 三次握手建连
+        const ip = net.resolve(host, 6000) catch |err| {
+            log.warn("DNS 解析失败 ({s}): {s}", .{ host, @errorName(err) });
+            return err;
         };
-        var res: ?*AddrInfo = null;
-        if (lwip.lwip_getaddrinfo(@ptrCast(&host_z), @ptrCast(&port_z), &hints, &res) != 0 or res == null) {
-            log.warn("DNS 解析失败: {s}:{d}", .{ host, port });
-            return error.DnsFailed;
-        }
-        defer lwip.lwip_freeaddrinfo(res.?);
-
-        const ai = res.?;
-        const sock = lwip.lwip_socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
-        if (sock < 0) return error.SocketFailed;
-        errdefer _ = lwip.lwip_close(sock);
-
-        // 8s 建连/读写超时 + TCP_NODELAY 零攒包延迟
-        const tv = TimeVal{ .tv_sec = 8, .tv_usec = 0 };
-        _ = lwip.lwip_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, @sizeOf(TimeVal));
-        _ = lwip.lwip_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, @sizeOf(TimeVal));
-        const nodelay: c_int = 1;
-        _ = lwip.lwip_setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, @sizeOf(c_int));
-
-        if (lwip.lwip_connect(sock, ai.ai_addr.?, ai.ai_addrlen) < 0) {
-            log.warn("TCP 连接失败: {s}:{d}", .{ host, port });
-            return error.ConnectFailed;
-        }
+        const handle = net.tcpConnect(ip, port, 8000) catch |err| {
+            log.warn("TCP 连接失败 ({s}:{d}): {s}", .{ host, port, @errorName(err) });
+            return err;
+        };
+        errdefer net.tcpClose(handle);
 
         // 2. 在 PSRAM 中分配客户端结构与流缓冲（零栈占用、零内部 SRAM 压力）
         const self = try alloc.create(WsClient);
@@ -470,9 +394,9 @@ pub const WsClient = struct {
 
         self.* = .{
             .alloc = alloc,
-            .sock = sock,
+            .handle = handle,
             .is_wss = is_wss,
-            .tcp = TcpStream.init(sock, tcp_read_buf, tcp_write_buf),
+            .tcp = TcpStream.init(handle, tcp_read_buf, tcp_write_buf),
             .tcp_read_buf = tcp_read_buf,
             .tcp_write_buf = tcp_write_buf,
         };
@@ -523,20 +447,11 @@ pub const WsClient = struct {
         try self.flush();
 
         try verifyUpgradeResponse(self.reader());
-
-        // 握手完成后，将读写超时设为 2s，由 pollReadable 控制非阻塞轮询
-        const rw_tv = TimeVal{ .tv_sec = 2, .tv_usec = 0 };
-        _ = lwip.lwip_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rw_tv, @sizeOf(TimeVal));
-        _ = lwip.lwip_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &rw_tv, @sizeOf(TimeVal));
-
         return self;
     }
 
     pub fn deinit(self: *WsClient) void {
-        if (is_esp and self.sock >= 0) {
-            _ = lwip.lwip_close(self.sock);
-            self.sock = -1;
-        }
+        if (is_esp) net.tcpClose(self.handle);
         if (self.tls_rec_buf) |b| self.alloc.free(b);
         if (self.tls_tx_buf) |b| self.alloc.free(b);
         if (self.tls_io_r) |b| self.alloc.free(b);
@@ -561,7 +476,7 @@ pub const WsClient = struct {
         try self.tcp.writer.flush();
     }
 
-    /// 检查是否有已缓冲明文或底层 TCP 可读数据（支持 wait_ms == 0 严格非阻塞）
+    /// 检查是否有已缓冲明文或底层纯 Zig TCP 可读数据（支持 wait_ms == 0 严格非阻塞）
     pub fn pollReadable(self: *WsClient, wait_ms: c_int) !bool {
         if (self.reader().bufferedLen() > 0) return true;
         if (self.tls_stream) |*ts| {
@@ -569,17 +484,7 @@ pub const WsClient = struct {
         }
         if (self.is_wss and self.tcp.reader.bufferedLen() > 0) return true;
         if (!is_esp) return false;
-
-        var pfd = [_]PollFd{.{
-            .fd = self.sock,
-            .events = POLLIN,
-            .revents = 0,
-        }};
-        const rc = lwip.lwip_poll(&pfd, 1, wait_ms);
-        if (rc < 0) return error.PollFailed;
-        if (rc == 0) return false;
-        if ((pfd[0].revents & (POLLERR | POLLNVAL)) != 0) return error.SocketError;
-        return (pfd[0].revents & (POLLIN | POLLHUP)) != 0;
+        return try net.tcpPollRead(self.handle, @intCast(@max(0, wait_ms)));
     }
 
     /// 等待并读取一条完整 WebSocket 消息（无数据时返回 null，连接断开返回 error）
