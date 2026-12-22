@@ -11,6 +11,7 @@ const sys = idf.sys;
 const config = @import("config.zig");
 const wifi = @import("wifi.zig");
 const audio = @import("audio.zig");
+const dsp = @import("dsp.zig");
 const pet_face = @import("pet_face.zig");
 const ir = @import("ir.zig");
 
@@ -151,12 +152,17 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     defer alloc.free(rx_buf);
     const pcm_in = alloc.alloc(i16, 960) catch return; // 60ms @ 16kHz
     defer alloc.free(pcm_in);
+    const ref_in = alloc.alloc(i16, 960) catch return; // 60ms 喇叭参考波形
+    defer alloc.free(ref_in);
     const b64_buf = alloc.alloc(u8, 4096) catch return;
     defer alloc.free(b64_buf);
     const tx_buf = alloc.alloc(u8, 4608) catch return;
     defer alloc.free(tx_buf);
     const pcm_out = alloc.alloc(i16, 8192) catch return;
     defer alloc.free(pcm_out);
+    const frontend = alloc.create(dsp.AudioFrontEnd) catch return;
+    defer alloc.destroy(frontend);
+    frontend.* = .{};
 
     while (true) {
         @atomicStore(bool, &g_connected, false, .release);
@@ -175,7 +181,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
         const proto = config.settings.server_proto;
         log.info("正在连接语音服务 ({s}): {s}", .{ @tagName(proto), config.settings.serverUrl() });
 
-        runSession(proto, &url, rx_buf, pcm_in, b64_buf, tx_buf, pcm_out);
+        runSession(proto, &url, frontend, rx_buf, pcm_in, ref_in, b64_buf, tx_buf, pcm_out);
 
         @atomicStore(bool, &g_connected, false, .release);
         pushMood(.idle);
@@ -192,8 +198,10 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
 fn runSession(
     proto: config.ServerProto,
     url: *const ParsedUrl,
+    frontend: *dsp.AudioFrontEnd,
     rx_buf: []u8,
     pcm_in: []i16,
+    ref_in: []i16,
     b64_buf: []u8,
     tx_buf: []u8,
     pcm_out: []i16,
@@ -323,19 +331,44 @@ fn runSession(
             }
         }
 
-        // 2. 采集麦克风并按对应协议上行音频
+        // 2. 采集麦克风 -> 纯 Zig DSP 前端 (HPF + NLMS AEC 回声消除 + 自适应降噪 VAD) -> 上行
         const snd = g_audio orelse continue;
         const samples_read = snd.readMicPcm16Timeout(pcm_in, 20) catch 0;
         if (samples_read == 0) continue;
 
         const samples = pcm_in[0..samples_read];
-        const energy = calcAvgAbs(samples);
+        const ref_samples = ref_in[0..samples_read];
+        _ = snd.popSpeakerRef(ref_samples);
+        const fe = frontend.process(samples, ref_samples);
+        const ptt = @atomicRmw(bool, &g_ptt_toggle, .Xchg, false, .acq_rel);
 
         switch (proto) {
             .xiaozhi => {
-                // 支持按键/摸头切换或简易能量触发说话
-                const ptt = @atomicRmw(bool, &g_ptt_toggle, .Xchg, false, .acq_rel);
-                if (!listening and !speaking and (ptt or energy > 650)) {
+                // 播音期间检测到用户插话打断或按键打断：立即闭嘴并通知服务端 abort
+                if (speaking and (fe.barge_in or ptt)) {
+                    log.info("检测到说话打断，立即停止播音", .{});
+                    snd.abortPlayback();
+                    speaking = false;
+                    listening = true;
+                    silence_frames = 0;
+                    pushMood(.listening);
+                    const abort_msg = std.fmt.bufPrint(
+                        tx_buf,
+                        "{{\"session_id\":\"{s}\",\"type\":\"abort\",\"reason\":\"barge_in\"}}",
+                        .{session_id[0..session_id_len]},
+                    ) catch continue;
+                    if (!wsSendText(ws, abort_msg)) return;
+                    const start_msg = std.fmt.bufPrint(
+                        tx_buf,
+                        "{{\"session_id\":\"{s}\",\"type\":\"listen\",\"state\":\"start\",\"mode\":\"manual\"}}",
+                        .{session_id[0..session_id_len]},
+                    ) catch continue;
+                    if (!wsSendText(ws, start_msg)) return;
+                    if (!wsSendBinary(ws, std.mem.sliceAsBytes(samples))) return;
+                    continue;
+                }
+
+                if (!listening and !speaking and (ptt or fe.speech)) {
                     listening = true;
                     silence_frames = 0;
                     pushMood(.listening);
@@ -345,16 +378,16 @@ fn runSession(
                         .{session_id[0..session_id_len]},
                     ) catch continue;
                     if (!wsSendText(ws, msg)) return;
+                    if (!wsSendBinary(ws, std.mem.sliceAsBytes(samples))) return;
                 } else if (listening) {
-                    const bytes = std.mem.sliceAsBytes(samples);
-                    if (!wsSendBinary(ws, bytes)) return;
+                    if (!wsSendBinary(ws, std.mem.sliceAsBytes(samples))) return;
 
-                    if (energy < 320) {
+                    if (!fe.speech) {
                         silence_frames += 1;
                     } else {
                         silence_frames = 0;
                     }
-                    if (ptt or silence_frames >= 20) {
+                    if (ptt or silence_frames >= 16) {
                         listening = false;
                         pushMood(.thinking);
                         const msg = std.fmt.bufPrint(
@@ -367,7 +400,16 @@ fn runSession(
                 }
             },
             .realtime => {
-                // OpenAI Realtime 全双工流式上行 Base64 PCM16（server_vad 自动断句和打断）
+                // 播音期间检测到用户开口打断：本地立即止音并通知服务端取消当前回复
+                if (speaking and (fe.barge_in or ptt)) {
+                    log.info("Realtime 检测到说话打断，取消当前回复", .{});
+                    snd.abortPlayback();
+                    speaking = false;
+                    pushMood(.listening);
+                    if (!wsSendText(ws, "{\"type\":\"response.cancel\"}")) return;
+                }
+
+                // 全双工流式上行经过 AEC 回声消除和降噪的干净 PCM16
                 const bytes = std.mem.sliceAsBytes(samples);
                 const encoded = std.base64.standard.Encoder.encode(b64_buf, bytes);
                 const msg = std.fmt.bufPrint(
@@ -405,10 +447,12 @@ fn handleXiaozhiJson(
     if (std.mem.eql(u8, msg_type, "tts")) {
         if (extractJsonStr(json, "state")) |st| {
             if (std.mem.eql(u8, st, "start") or std.mem.eql(u8, st, "sentence_start")) {
+                if (g_audio) |snd| snd.allowPlayback();
                 speaking.* = true;
                 pushMood(.speaking);
             } else if (std.mem.eql(u8, st, "stop")) {
                 speaking.* = false;
+                if (g_audio) |snd| snd.playSilence(140) catch {};
                 pushMood(.idle);
             }
         }
@@ -445,6 +489,9 @@ fn handleRealtimeJson(json: []const u8, pcm_out: []i16, speaking: *bool) void {
     }
 
     if (std.mem.eql(u8, msg_type, "response.audio.delta")) {
+        if (!speaking.*) {
+            if (g_audio) |snd| snd.allowPlayback();
+        }
         speaking.* = true;
         pushMood(.speaking);
         if (extractJsonStr(json, "delta")) |b64| {
@@ -460,6 +507,7 @@ fn handleRealtimeJson(json: []const u8, pcm_out: []i16, speaking: *bool) void {
 
     if (std.mem.eql(u8, msg_type, "response.audio.done") or std.mem.eql(u8, msg_type, "response.done")) {
         speaking.* = false;
+        if (g_audio) |snd| snd.playSilence(140) catch {};
         pushMood(.idle);
         return;
     }
@@ -508,13 +556,6 @@ fn wsSendText(ws: TransportHandle, data: []const u8) bool {
 
 fn wsSendBinary(ws: TransportHandle, data: []const u8) bool {
     return esp_transport_ws_send_raw(ws, WS_OPCODE_BINARY | WS_OPCODE_FIN, data.ptr, @intCast(data.len), 2000) >= 0;
-}
-
-fn calcAvgAbs(samples: []const i16) u32 {
-    if (samples.len == 0) return 0;
-    var sum: u64 = 0;
-    for (samples) |s| sum += @abs(s);
-    return @intCast(sum / samples.len);
 }
 
 fn mapEmotion(emo: []const u8) ?pet_face.Mood {
