@@ -15,6 +15,7 @@ const audio = @import("../drivers/audio.zig");
 const dsp = @import("../audio/dsp.zig");
 const kws = @import("../audio/kws.zig");
 const kws_cnn = @import("../audio/kws_cnn.zig");
+const vad_dtd = @import("../audio/vad_dtd.zig");
 const opus = @import("../audio/opus.zig");
 const tools = @import("tools.zig");
 const pet_face = @import("../ui/pet_face.zig");
@@ -185,6 +186,9 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
     const cnn_det = alloc.create(kws_cnn.CnnWakeDetector) catch return;
     defer alloc.destroy(cnn_det);
     @memset(std.mem.asBytes(cnn_det), 0);
+    const vad_det = alloc.create(vad_dtd.VadDtdDetector) catch return;
+    defer alloc.destroy(vad_det);
+    vad_det.initInPlace();
     var opus_enc = opus.Encoder.init(alloc) catch return;
     defer opus_enc.deinit();
     var opus_dec = opus.Decoder.init(alloc) catch return;
@@ -226,7 +230,7 @@ fn voiceTask(_: ?*anyopaque) callconv(.c) void {
         const rt_mode = config.settings.realtime_mode;
         log.info("正在连接语音服务 ({s}/{s}): {s}", .{ @tagName(proto), @tagName(rt_mode), config.settings.serverUrl() });
 
-        session.runSession(alloc, proto, rt_mode, &url, frontend, detector, cnn_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rt_fifo, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
+        session.runSession(alloc, proto, rt_mode, &url, frontend, detector, cnn_det, vad_det, &opus_enc, &opus_dec, opus_acc, opus_tx, rt_fifo, rx_buf, pcm_in, ref_in, pcm_24k, b64_buf, tx_buf, pcm_out);
 
         @atomicStore(bool, &g_connected, false, .release);
         pushMood(.idle);
