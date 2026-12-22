@@ -421,6 +421,19 @@ fn handleHttpClient(fd: c_int, buf: []u8) void {
             return;
         }
 
+        if (std.mem.eql(u8, path, "/api/wake/enroll")) {
+            voice.startWakeEnroll();
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, path, "/api/wake/clear")) {
+            voice.cancelWakeEnroll();
+            config.clearWakeTemplates();
+            sendResponse(fd, "200 OK", "application/json", "{\"ok\":true}");
+            return;
+        }
+
         if (std.mem.eql(u8, path, "/api/reboot")) {
             @atomicStore(u8, &pending_sys_action, @intFromEnum(SysAction.reboot), .release);
             sendResponse(fd, "200 OK", "application/json", "{\"ok\":true,\"msg\":\"设备正在重启...\"}");
@@ -464,9 +477,11 @@ fn buildStatusJson(out: []u8) []const u8 {
         @intFromEnum(config.settings.server_proto),
     });
     appendJsonEscaped(out, &pos, config.settings.serverUrl());
-    appendFmt(out, &pos, "\",\"server_has_token\":{s},\"voice_connected\":{s},\"ir_slots\":[", .{
+    appendFmt(out, &pos, "\",\"server_has_token\":{s},\"voice_connected\":{s},\"wake_count\":{d},\"wake_enrolling\":{d},\"ir_slots\":[", .{
         if (config.settings.server_token_len > 0) "true" else "false",
         if (voice.isConnected()) "true" else "false",
+        config.wakeTemplateCount(),
+        voice.getEnrollStep(),
     });
 
     for (0..config.max_ir_slots) |i| {
