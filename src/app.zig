@@ -78,8 +78,10 @@ fn run() !void {
         log.warn("Web 控制台启动失败: {s}", .{@errorName(err)});
     };
 
-    // 8. 启动蓝牙 BLE (NimBLE)：仅在非配网模式下启动，配网时让 Wi-Fi SoftAP 独占射频
-    if (!wifi.isApActive()) {
+    // 8. 启动蓝牙 BLE (NimBLE)：未配网时自动开启商业级双模配网（BLE 快扫 + SoftAP 兜底）；已配网时按配置按需启动
+    if (wifi.isApActive()) {
+        ble.enterProvisioning();
+    } else {
         ble.init(config.settings.ble_enabled) catch |err| {
             log.warn("BLE 蓝牙初始化失败: {s}", .{@errorName(err)});
         };
@@ -207,7 +209,8 @@ fn run() !void {
             }
         }
 
-        // 响应 BLE / Web / 语音服务表情切换
+        // 响应 BLE / Web / 语音服务表情切换，以及 BLE 异步 Wi-Fi 扫描/状态推送
+        ble.pollTasks();
         if (ble.takePendingMood()) |m| face.mood = m;
         if (web.takePendingMood()) |m| face.mood = m;
         if (voice.takePendingMood()) |m| face.mood = m;
@@ -226,20 +229,21 @@ fn run() !void {
             },
         }
 
-        // 刚连上家庭 Wi-Fi：切开心表情，5 秒后自动关闭配网热点省电
+        // 刚连上家庭 Wi-Fi：切开心表情、实时经由 BLE 推送局域网 IP，5 秒后自动关闭配网热点与配网蓝牙
         if (wifi.takeJustConnected()) {
             face.mood = .happy;
-            if (wifi.isApActive()) ap_close_countdown = 150;
+            ble.notifyStatus();
+            if (wifi.isApActive() or ble.isProvisioning()) ap_close_countdown = 150;
         }
         if (ap_close_countdown > 0) {
             ap_close_countdown -= 1;
             if (ap_close_countdown == 0) {
                 wifi.stopProvisioningAp();
-                if (config.settings.ble_enabled) ble.setEnabled(true);
+                ble.exitProvisioning(config.settings.ble_enabled);
             }
         }
 
-        // BOOT 键保留兜底：长按 3 秒呼出配网热点，短按切表情
+        // BOOT 键保留兜底：长按 3 秒同时呼出 BLE 配网 + SoftAP 热点，短按切表情/唤醒
         const boot_now = !boot_btn.read();
         if (boot_now) {
             boot_hold_frames += 1;
@@ -247,6 +251,7 @@ fn run() !void {
                 boot_long_triggered = true;
                 ap_close_countdown = 0;
                 wifi.startProvisioningAp() catch {};
+                ble.enterProvisioning();
                 face.mood = .listening;
             }
         } else {
