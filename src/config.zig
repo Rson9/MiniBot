@@ -1,22 +1,19 @@
-//! 桌宠统一配置中心 & NVS 持久化存储
+//! 桌宠统一配置中心 & 纯 Zig Flash KV 持久化存储 (零 NVS 依赖)
 //!
-//! NVS 命名空间:
-//!   - "pet_cfg"  : 蓝牙开关、亮度、音量、语音服务协议/地址/Token
-//!   - "ir_devs"  : 已绑定的红外家电列表 (供服务端/AI 语音控制)
-//!   - "ir_slots" : 自定义红外学习槽位 (兜底小众家电)
+//! KV 键空间:
+//!   - "basic" / "srv_url" / "srv_tok" : 蓝牙开关、亮度、音量、语音服务协议/地址/Token
+//!   - "ir_d0".."ir_d7"                : 已绑定的红外家电列表 (供服务端/AI 语音控制)
+//!   - "ir_s0".."ir_s7"                : 自定义红外学习槽位
+//!   - "wake_0".."wake_2"              : 离线自定义唤醒词模板
 
 const std = @import("std");
 const idf = @import("esp_idf");
 const sys = idf.sys;
+const kv = @import("kv.zig");
 const ir = @import("ir.zig");
 const kws = @import("kws.zig");
 
 const log = std.log.scoped(.cfg);
-
-const ns_cfg = "pet_cfg";
-const ns_ir = "ir_slots";
-const ns_dev = "ir_devs";
-const ns_wake = "wake_cfg";
 
 pub const max_ir_slots = 8;
 pub const max_ir_devices = 8;
@@ -90,15 +87,11 @@ pub fn wakeTemplateCount() usize {
     return cnt;
 }
 
-/// 开机从 NVS 加载全部配置和红外设备
+/// 开机从纯 Zig Flash KV 加载全部配置和红外设备
 pub fn loadAll() void {
-    var h: sys.nvs_handle_t = 0;
-    if (sys.nvs_open(ns_cfg, sys.NVS_READONLY, &h) == sys.ESP_OK) {
-        defer sys.nvs_close(h);
-
-        var flags: [5]u8 = .{ 0, 100, 80, 0, 0 };
-        var flen: usize = flags.len;
-        if (sys.nvs_get_blob(h, "basic", &flags, &flen) == sys.ESP_OK and flen >= 3) {
+    var flags: [5]u8 = .{ 0, 100, 80, 0, 0 };
+    if (kv.get("basic", &flags)) |flen| {
+        if (flen >= 3) {
             settings.ble_enabled = (flags[0] != 0);
             settings.brightness = @min(flags[1], 100);
             settings.volume = @min(flags[2], 100);
@@ -109,48 +102,33 @@ pub fn loadAll() void {
                 settings.realtime_mode = std.enums.fromInt(RealtimeMode, flags[4]) orelse .pipeline;
             }
         }
-
-        loadStr(h, "srv_url", &settings.server_url, &settings.server_url_len);
-        loadStr(h, "srv_tok", &settings.server_token, &settings.server_token_len);
     }
 
-    var ih: sys.nvs_handle_t = 0;
-    if (sys.nvs_open(ns_ir, sys.NVS_READONLY, &ih) == sys.ESP_OK) {
-        defer sys.nvs_close(ih);
-        for (0..max_ir_slots) |idx| {
-            const key = [2:0]u8{ 's', @intCast('0' + idx) };
-            var blen: usize = @sizeOf(IrSlot);
-            _ = sys.nvs_get_blob(ih, &key, &ir_slots[idx], &blen);
+    loadStr("srv_url", &settings.server_url, &settings.server_url_len);
+    loadStr("srv_tok", &settings.server_token, &settings.server_token_len);
+
+    for (0..max_ir_slots) |idx| {
+        const key = [5]u8{ 'i', 'r', '_', 's', @intCast('0' + idx) };
+        _ = kv.get(&key, std.mem.asBytes(&ir_slots[idx]));
+    }
+
+    var dloaded: usize = 0;
+    for (0..max_ir_devices) |idx| {
+        const key = [5]u8{ 'i', 'r', '_', 'd', @intCast('0' + idx) };
+        if (kv.get(&key, std.mem.asBytes(&ir_devices[idx]))) |blen| {
+            if (blen == @sizeOf(IrDevice) and ir_devices[idx].used != 0) dloaded += 1;
         }
     }
+    if (dloaded > 0) log.info("已加载 {d} 个红外家电", .{dloaded});
 
-    var dh: sys.nvs_handle_t = 0;
-    if (sys.nvs_open(ns_dev, sys.NVS_READONLY, &dh) == sys.ESP_OK) {
-        defer sys.nvs_close(dh);
-        var dloaded: usize = 0;
-        for (0..max_ir_devices) |idx| {
-            const key = [2:0]u8{ 'd', @intCast('0' + idx) };
-            var blen: usize = @sizeOf(IrDevice);
-            if (sys.nvs_get_blob(dh, &key, &ir_devices[idx], &blen) == sys.ESP_OK and blen == @sizeOf(IrDevice)) {
-                if (ir_devices[idx].used != 0) dloaded += 1;
-            }
+    var wloaded: usize = 0;
+    for (0..kws.max_templates) |idx| {
+        const key = [6]u8{ 'w', 'a', 'k', 'e', '_', @intCast('0' + idx) };
+        if (kv.get(&key, std.mem.asBytes(&wake_templates[idx]))) |blen| {
+            if (blen == @sizeOf(kws.WakeTemplate) and wake_templates[idx].used != 0) wloaded += 1;
         }
-        if (dloaded > 0) log.info("已加载 {d} 个红外家电", .{dloaded});
     }
-
-    var wh: sys.nvs_handle_t = 0;
-    if (sys.nvs_open(ns_wake, sys.NVS_READONLY, &wh) == sys.ESP_OK) {
-        defer sys.nvs_close(wh);
-        var wloaded: usize = 0;
-        for (0..kws.max_templates) |idx| {
-            const key = [2:0]u8{ 'w', @intCast('0' + idx) };
-            var blen: usize = @sizeOf(kws.WakeTemplate);
-            if (sys.nvs_get_blob(wh, &key, &wake_templates[idx], &blen) == sys.ESP_OK and blen == @sizeOf(kws.WakeTemplate)) {
-                if (wake_templates[idx].used != 0) wloaded += 1;
-            }
-        }
-        if (wloaded > 0) log.info("已加载 {d} 条离线自定义唤醒词模板", .{wloaded});
-    }
+    if (wloaded > 0) log.info("已加载 {d} 条离线自定义唤醒词模板", .{wloaded});
 
     log.info("配置就绪: BLE={s}, 亮度={d}%, 音量={d}%, 协议={s}({s})", .{
         if (settings.ble_enabled) "开" else "关",
@@ -163,19 +141,14 @@ pub fn loadAll() void {
 
 /// 保存基础参数 (BLE / 亮度 / 音量 / 协议 / 引擎模式)
 pub fn saveBasic() !void {
-    var h: sys.nvs_handle_t = 0;
-    try idf.err.espCheckError(sys.nvs_open(ns_cfg, sys.NVS_READWRITE, &h));
-    defer sys.nvs_close(h);
-
     const flags = [_]u8{
         if (settings.ble_enabled) 1 else 0,
         settings.brightness,
         settings.volume,
-        @intFromEnum(settings.server_proto),
-        @intFromEnum(settings.realtime_mode),
+        @backingInt(settings.server_proto),
+        @backingInt(settings.realtime_mode),
     };
-    try idf.err.espCheckError(sys.nvs_set_blob(h, "basic", &flags, flags.len));
-    try idf.err.espCheckError(sys.nvs_commit(h));
+    try kv.set("basic", &flags);
 }
 
 /// 保存语音服务端配置 (协议 / Realtime 引擎模式 / 地址 / Token)
@@ -190,12 +163,8 @@ pub fn saveServer(proto: ServerProto, rt_mode: RealtimeMode, url: ?[]const u8, t
     }
 
     try saveBasic();
-    var h: sys.nvs_handle_t = 0;
-    try idf.err.espCheckError(sys.nvs_open(ns_cfg, sys.NVS_READWRITE, &h));
-    defer sys.nvs_close(h);
-    try saveStr(h, "srv_url", settings.serverUrl());
-    try saveStr(h, "srv_tok", settings.serverToken());
-    try idf.err.espCheckError(sys.nvs_commit(h));
+    try kv.set("srv_url", settings.serverUrl());
+    try kv.set("srv_tok", settings.serverToken());
     log.info("服务配置已保存: proto={s}, mode={s}, url={s}", .{ @tagName(proto), @tagName(rt_mode), settings.serverUrl() });
 }
 
@@ -215,13 +184,8 @@ pub fn saveIrSlot(slot_idx: usize, name: []const u8, syms: []const ir.Symbol) !v
     }
     ir_slots[slot_idx] = slot;
 
-    var h: sys.nvs_handle_t = 0;
-    try idf.err.espCheckError(sys.nvs_open(ns_ir, sys.NVS_READWRITE, &h));
-    defer sys.nvs_close(h);
-
-    const key = [2:0]u8{ 's', @intCast('0' + slot_idx) };
-    try idf.err.espCheckError(sys.nvs_set_blob(h, &key, &ir_slots[slot_idx], @sizeOf(IrSlot)));
-    try idf.err.espCheckError(sys.nvs_commit(h));
+    const key = [5]u8{ 'i', 'r', '_', 's', @intCast('0' + slot_idx) };
+    try kv.set(&key, std.mem.asBytes(&ir_slots[slot_idx]));
 }
 
 /// 删除指定红外槽位
@@ -229,13 +193,8 @@ pub fn deleteIrSlot(slot_idx: usize) !void {
     if (slot_idx >= max_ir_slots) return error.InvalidIrSlot;
     ir_slots[slot_idx] = .{};
 
-    var h: sys.nvs_handle_t = 0;
-    try idf.err.espCheckError(sys.nvs_open(ns_ir, sys.NVS_READWRITE, &h));
-    defer sys.nvs_close(h);
-
-    const key = [2:0]u8{ 's', @intCast('0' + slot_idx) };
-    _ = sys.nvs_erase_key(h, &key);
-    _ = sys.nvs_commit(h);
+    const key = [5]u8{ 'i', 'r', '_', 's', @intCast('0' + slot_idx) };
+    try kv.delete(&key);
 }
 
 /// 添加一个已配对的家电设备（供服务端/AI 语音控制）
@@ -254,12 +213,8 @@ pub fn addIrDevice(kind: u8, brand: u8, name: []const u8) !usize {
     dev.name_len = @intCast(nlen);
     ir_devices[idx] = dev;
 
-    var h: sys.nvs_handle_t = 0;
-    try idf.err.espCheckError(sys.nvs_open(ns_dev, sys.NVS_READWRITE, &h));
-    defer sys.nvs_close(h);
-    const key = [2:0]u8{ 'd', @intCast('0' + idx) };
-    try idf.err.espCheckError(sys.nvs_set_blob(h, &key, &ir_devices[idx], @sizeOf(IrDevice)));
-    try idf.err.espCheckError(sys.nvs_commit(h));
+    const key = [5]u8{ 'i', 'r', '_', 'd', @intCast('0' + idx) };
+    try kv.set(&key, std.mem.asBytes(&ir_devices[idx]));
     return idx;
 }
 
@@ -268,44 +223,31 @@ pub fn deleteIrDevice(idx: usize) !void {
     if (idx >= max_ir_devices) return error.InvalidIrSlot;
     ir_devices[idx] = .{};
 
-    var h: sys.nvs_handle_t = 0;
-    try idf.err.espCheckError(sys.nvs_open(ns_dev, sys.NVS_READWRITE, &h));
-    defer sys.nvs_close(h);
-    const key = [2:0]u8{ 'd', @intCast('0' + idx) };
-    _ = sys.nvs_erase_key(h, &key);
-    _ = sys.nvs_commit(h);
+    const key = [5]u8{ 'i', 'r', '_', 'd', @intCast('0' + idx) };
+    try kv.delete(&key);
 }
 
-/// 保存一条自定义唤醒词模板 (idx: 0..2) 到 NVS
+/// 保存一条自定义唤醒词模板 (idx: 0..2) 到 Flash KV
 pub fn saveWakeTemplate(idx: usize, tmpl: kws.WakeTemplate) !void {
     if (idx >= kws.max_templates) return error.InvalidWakeSlot;
     wake_templates[idx] = tmpl;
 
-    var h: sys.nvs_handle_t = 0;
-    try idf.err.espCheckError(sys.nvs_open(ns_wake, sys.NVS_READWRITE, &h));
-    defer sys.nvs_close(h);
-    const key = [2:0]u8{ 'w', @intCast('0' + idx) };
-    try idf.err.espCheckError(sys.nvs_set_blob(h, &key, &wake_templates[idx], @sizeOf(kws.WakeTemplate)));
-    try idf.err.espCheckError(sys.nvs_commit(h));
+    const key = [6]u8{ 'w', 'a', 'k', 'e', '_', @intCast('0' + idx) };
+    try kv.set(&key, std.mem.asBytes(&wake_templates[idx]));
     log.info("已保存唤醒词模板 #{d} ({d} 帧)", .{ idx + 1, tmpl.frame_count });
 }
 
 /// 清空全部自定义唤醒词模板
 pub fn clearWakeTemplates() void {
     wake_templates = @splat(.{});
-    var h: sys.nvs_handle_t = 0;
-    if (sys.nvs_open(ns_wake, sys.NVS_READWRITE, &h) == sys.ESP_OK) {
-        defer sys.nvs_close(h);
-        _ = sys.nvs_erase_all(h);
-        _ = sys.nvs_commit(h);
-    }
+    kv.deletePrefix("wake_");
     log.info("已清空自定义唤醒词", .{});
 }
 
-/// 清空整个 NVS 分区（恢复出厂设置）
+/// 清空整个 Flash KV 分区（恢复出厂设置）
 pub fn factoryReset() void {
-    log.warn("执行恢复出厂设置，正在清空 NVS...", .{});
-    _ = sys.nvs_flash_erase();
+    log.warn("执行恢复出厂设置，正在清空 Flash KV...", .{});
+    kv.eraseAll() catch {};
     sys.esp_restart();
 }
 
@@ -316,16 +258,9 @@ fn copyField(dst: []u8, dst_len: *usize, src: []const u8) void {
     dst_len.* = n;
 }
 
-fn loadStr(h: sys.nvs_handle_t, key: [*:0]const u8, dst: []u8, dst_len: *usize) void {
-    var len: usize = dst.len;
-    if (sys.nvs_get_str(h, key, dst.ptr, &len) == sys.ESP_OK and len > 0) {
-        dst_len.* = len - 1;
+fn loadStr(key: []const u8, dst: []u8, dst_len: *usize) void {
+    if (kv.get(key, dst[0 .. dst.len - 1])) |len| {
+        dst[len] = 0;
+        dst_len.* = len;
     }
-}
-
-fn saveStr(h: sys.nvs_handle_t, key: [*:0]const u8, val: []const u8) !void {
-    var tmp: [200]u8 = @splat(0);
-    const n = @min(val.len, tmp.len - 1);
-    @memcpy(tmp[0..n], val[0..n]);
-    try idf.err.espCheckError(sys.nvs_set_str(h, key, &tmp));
 }

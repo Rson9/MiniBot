@@ -1,15 +1,14 @@
 //! Wi-Fi Station 联网模块 (配合商业级 BLE 蓝牙配网使用)
-//! - 优先从 NVS 读取已保存 Wi-Fi；无配置时进入待配网态，由 BLE 配网写入凭据后自动联网
+//! - 优先从纯 Zig Flash KV 读取已保存 Wi-Fi；无配置时进入待配网态，由 BLE 配网写入凭据后自动联网
 //! - 连上家里 Wi-Fi 后可通过 http://minibot.local/ 或局域网 IP 访问 Web 控制台
 
 const std = @import("std");
 const idf = @import("esp_idf");
 const sys = idf.sys;
 const board = @import("board.zig");
+const kv = @import("kv.zig");
 
 const log = std.log.scoped(.wifi);
-
-const nvs_namespace = "wifi_cfg";
 
 pub const State = enum(u8) {
     unconfigured,
@@ -187,7 +186,7 @@ fn ensureWifiDriverInit() !void {
         .ampdu_rx_enable = 1,
         .ampdu_tx_enable = 1,
         .amsdu_tx_enable = 0,
-        .nvs_enable = 1,
+        .nvs_enable = 0,
         .nano_enable = 0,
         .rx_ba_win = 6,
         .wifi_task_core_id = 0,
@@ -269,32 +268,19 @@ const Creds = struct {
 };
 
 fn loadFromNvs(ssid_buf: *[33]u8, pass_buf: *[65]u8) ?Creds {
-    var handle: sys.nvs_handle_t = 0;
-    if (sys.nvs_open(nvs_namespace, sys.NVS_READONLY, &handle) != sys.ESP_OK) return null;
-    defer sys.nvs_close(handle);
+    const s_len = kv.get("wifi_ssid", ssid_buf[0..32]) orelse return null;
+    if (s_len == 0) return null;
+    ssid_buf[s_len] = 0;
 
-    var s_len: usize = ssid_buf.len;
-    if (sys.nvs_get_str(handle, "ssid", ssid_buf, &s_len) != sys.ESP_OK or s_len <= 1) return null;
-
-    var p_len: usize = pass_buf.len;
-    const pass_ok = (sys.nvs_get_str(handle, "pass", pass_buf, &p_len) == sys.ESP_OK and p_len > 0);
+    const p_len = kv.get("wifi_pass", pass_buf[0..64]) orelse 0;
+    pass_buf[p_len] = 0;
     return .{
-        .ssid = ssid_buf[0 .. s_len - 1],
-        .pass = if (pass_ok) pass_buf[0 .. p_len - 1] else "",
+        .ssid = ssid_buf[0..s_len],
+        .pass = pass_buf[0..p_len],
     };
 }
 
 fn saveToNvs(ssid: []const u8, password: []const u8) !void {
-    var handle: sys.nvs_handle_t = 0;
-    try idf.err.espCheckError(sys.nvs_open(nvs_namespace, sys.NVS_READWRITE, &handle));
-    defer sys.nvs_close(handle);
-
-    var s_z: [33]u8 = @splat(0);
-    var p_z: [65]u8 = @splat(0);
-    @memcpy(s_z[0..ssid.len], ssid);
-    @memcpy(p_z[0..password.len], password);
-
-    try idf.err.espCheckError(sys.nvs_set_str(handle, "ssid", &s_z));
-    try idf.err.espCheckError(sys.nvs_set_str(handle, "pass", &p_z));
-    try idf.err.espCheckError(sys.nvs_commit(handle));
+    try kv.set("wifi_ssid", ssid);
+    try kv.set("wifi_pass", password);
 }

@@ -11,6 +11,7 @@ const st7789 = @import("st7789.zig");
 const pet_face = @import("pet_face.zig");
 const ir = @import("ir.zig");
 const audio = @import("audio.zig");
+const kv = @import("kv.zig");
 const config = @import("config.zig");
 const wifi = @import("wifi.zig");
 const ble = @import("ble.zig");
@@ -34,14 +35,8 @@ fn run() !void {
     log.info("=== MiniBot 启动 (reset={s}/{d}) ===", .{ web.resetReasonName(@intCast(rst)), rst });
     log.info("Zig {s} | CPU: {s}", .{ @as([]const u8, builtin.zig_version_string), builtin.cpu.model.name });
 
-    // 1. 初始化 NVS 并加载持久化配置 (蓝牙/亮度/音量/AI/红外码本)
-    const nvs_ret = sys.nvs_flash_init();
-    if (nvs_ret == sys.ESP_ERR_NVS_NO_FREE_PAGES or nvs_ret == sys.ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        try idf.err.espCheckError(sys.nvs_flash_erase());
-        try idf.err.espCheckError(sys.nvs_flash_init());
-    } else {
-        try idf.err.espCheckError(nvs_ret);
-    }
+    // 1. 初始化纯 Zig 掉电安全 Flash KV 并加载持久化配置 (蓝牙/亮度/音量/AI/红外码本)
+    try kv.init();
     config.loadAll();
 
     // 2. 强制从 8MB Octal PSRAM 分配 240x240 RGB565 帧缓冲 (115 KB)，把宝贵的内部 SRAM 全留给 Wi-Fi / BLE / DMA
