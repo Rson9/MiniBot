@@ -11,12 +11,27 @@ export default defineConfig({
     }
   },
   themeConfig: {
+    logo: '/logo.svg',
     siteTitle: 'MiniBot',
     socialLinks: [
       { icon: 'github', link: 'https://github.com/Rson9/MiniBot' }
     ],
     search: {
-      provider: 'local'
+      provider: 'local',
+      options: {
+        locales: {
+          root: {
+            translations: {
+              button: { buttonText: '搜索文档...' },
+              modal: {
+                noResultsText: '未找到相关内容',
+                resetButtonTitle: '清除查询',
+                footer: { selectText: '选择', navigateText: '切换', closeText: '关闭' }
+              }
+            }
+          }
+        }
+      }
     }
   },
   locales: {
@@ -26,14 +41,7 @@ export default defineConfig({
       description: '纯 Zig ESP32-S3 AI 语音桌宠',
       themeConfig: {
         nav: [
-          { text: '文档', link: '/guide/getting-started' },
-          {
-            text: '工具',
-            items: [
-              { text: '一键刷机', link: '/flash' },
-              { text: '蓝牙配网', link: '/setup' }
-            ]
-          }
+          { text: '文档', link: '/guide/getting-started' }
         ],
         sidebar: [
           {
@@ -80,14 +88,7 @@ export default defineConfig({
       description: 'Pure-Zig ESP32-S3 AI Voice Desktop Pet',
       themeConfig: {
         nav: [
-          { text: 'Docs', link: '/en/guide/getting-started' },
-          {
-            text: 'Tools',
-            items: [
-              { text: 'Web Flasher', link: '/en/flash' },
-              { text: 'BLE Setup', link: '/en/setup' }
-            ]
-          }
+          { text: 'Docs', link: '/en/guide/getting-started' }
         ],
         sidebar: [
           {
