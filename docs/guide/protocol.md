@@ -26,7 +26,7 @@ MiniBot 广播名称为 **`MiniBot`**，暴露自定义 GATT Service **`0xFFF0`*
   "server_proto": 1,
   "realtime_mode": 0,
   "server_url": "ws://192.168.1.8:3000/v1/realtime",
-  "server_token": "em_xxxx",
+  "server_token": "sk-xxxx",
   "cert_sha256": ""
 }
 ```
