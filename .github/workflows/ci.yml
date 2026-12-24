@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_XTENSA_TAG: 0.17.0-xtensa
+  ZIG_XTENSA_ARCHIVE: zig-relsafe-x86_64-linux-musl-baseline.tar.xz
+  XTENSA_GCC_TAG: esp-15.2.0_20251204
+  XTENSA_GCC_ARCHIVE: xtensa-esp-elf-15.2.0_20251204-x86_64-linux-gnu.tar.xz
+
+jobs:
+  firmware:
+    name: Unit Tests & ESP32-S3 Release Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check <= 500 lines per Zig source file
+        run: |
+          over=0
+          for f in $(find src -name '*.zig' | sort); do
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 500 ]; then
+              echo "::error file=$f::File has $lines lines (limit: 500)"
+              over=1
+            fi
+          done
+          exit $over
+
+      - name: Cache toolchains
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.minibot-tools
+          key: minibot-tools-${{ env.ZIG_XTENSA_TAG }}-${{ env.XTENSA_GCC_TAG }}
+
+      - name: Install zig-xtensa & xtensa-esp-elf
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.minibot-tools/zig ~/.minibot-tools/gcc
+          curl -fsSL "https://github.com/kassane/zig-espressif-bootstrap/releases/download/${ZIG_XTENSA_TAG}/${ZIG_XTENSA_ARCHIVE}" \
+            | tar -xJ -C ~/.minibot-tools/zig --strip-components=1
+          curl -fsSL "https://github.com/espressif/crosstool-NG/releases/download/${XTENSA_GCC_TAG}/${XTENSA_GCC_ARCHIVE}" \
+            | tar -xJ -C ~/.minibot-tools/gcc --strip-components=1
+
+      - name: Install esptool
+        run: python3 -m pip install --quiet esptool
+
+      - name: Export toolchain PATH
+        run: |
+          echo "$HOME/.minibot-tools/zig" >> "$GITHUB_PATH"
+          echo "$HOME/.minibot-tools/gcc/bin" >> "$GITHUB_PATH"
+
+      - name: Run pure-Zig host unit tests
+        run: |
+          zig test src/audio/dsp.zig
+          zig test src/hal/i2s.zig
+          zig test src/net/proto.zig
+          zig test src/net/tcp.zig
+          zig test src/net/mdns.zig
+          zig test src/storage/kv.zig
+
+      - name: Build ESP32-S3 release firmware
+        run: |
+          zig build -Drelease=true
+          BIN_SIZE=$(stat -c%s zig-out/minibot.bin)
+          echo "minibot.bin size: ${BIN_SIZE} bytes"
+          if [ "$BIN_SIZE" -gt 2097152 ]; then
+            echo "::error::minibot.bin exceeded 2MB budget (${BIN_SIZE} bytes)"
+            exit 1
+          fi
+
+      - name: Upload firmware bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: minibot-esp32s3-firmware
+          path: |
+            zig-out/minibot.bin
+            libs/esp32s3/boot/bootloader.bin
+            libs/esp32s3/boot/partition-table.bin
+
+  docs:
+    name: VitePress Docs Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install & Build Docs
+        working-directory: docs
+        run: |
+          npm ci
+          npm run build

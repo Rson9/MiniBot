@@ -2,14 +2,18 @@
 
 MiniBot 专为 **ESP32-S3-N16R8**（16MB Flash + 8MB Octal PSRAM）设计，零 CMake、零 Kconfig，日常修改约 **2 秒** 编译出固件。
 
-## 1. 准备工具链
+## 0. 零环境浏览器一键刷机（推荐）
 
-需要提前准备以下工具并加入 `PATH`：
+不想在本地安装 Zig 或 ESP-IDF 工具链？直接用桌面 Chrome / Edge 插上 USB 线打开 **[浏览器一键刷机](/flash.html)**，约 20 秒即可完成 bootloader + 分区表 + 最新纯 Zig 固件烧录，刷完直接跳转蓝牙配网！
+
+---
+
+## 1. 本地源码编译与烧录
+
+如需二次开发，请准备以下工具并加入 `PATH`：
 - `zig 0.17.0-xtensa`（支持 Xtensa LX7 后端）
 - `xtensa-esp32s3-elf-g++`（ESP-IDF 工具链链接器）
 - `esptool`（用于生成镜像与串口烧录）
-
-## 2. 编译与烧录
 
 ```bash
 # 克隆仓库
@@ -17,10 +21,10 @@ git clone https://github.com/Rson9/MiniBot.git
 cd MiniBot
 
 # 编译生成 zig-out/minibot.bin (~2 秒)
-zig build --release=safe
+zig build -Drelease=true
 
 # 一键烧录 bootloader + 分区表 + 固件到 ESP32-S3-N16R8
-zig build flash --release=safe -Dport=/dev/cu.usbmodemXXXX
+zig build flash -Drelease=true -Dport=/dev/cu.usbmodemXXXX
 ```
 
 ::: tip 本机表情与单测验证
