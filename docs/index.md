@@ -8,8 +8,7 @@ hero:
   actions:
     - theme: brand
       text: 浏览器一键刷机
-      link: /flash.html
-      target: _self
+      link: /flash
     - theme: alt
       text: 浏览器蓝牙配网
       link: /setup.html

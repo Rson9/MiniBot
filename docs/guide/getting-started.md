@@ -4,7 +4,7 @@ MiniBot 专为 **ESP32-S3-N16R8**（16MB Flash + 8MB Octal PSRAM）设计，零 
 
 ## 0. 零环境浏览器一键刷机（推荐）
 
-不想在本地安装 Zig 或 ESP-IDF 工具链？直接用桌面 Chrome / Edge 插上 USB 线打开 **[浏览器一键刷机](/flash.html)**，约 20 秒即可完成 bootloader + 分区表 + 最新纯 Zig 固件烧录，刷完直接跳转蓝牙配网！
+不想在本地安装 Zig 或 ESP-IDF 工具链？直接用桌面 Chrome / Edge 插上 USB 线打开 **[浏览器一键刷机](/flash)**，约 20 秒即可完成 bootloader + 分区表 + 最新纯 Zig 固件烧录，刷完直接跳转蓝牙配网！
 
 ---
 
