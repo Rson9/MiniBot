@@ -9,6 +9,7 @@
     "deploy": "npm run build && wrangler deploy"
   },
   "devDependencies": {
+    "esp-web-tools": "^10.5.2",
     "vitepress": "^1.6.3",
     "wrangler": "^4.176.2"
   }

@@ -37,7 +37,7 @@ zig build preview
 ## 3. 首次蓝牙配网（3 步上线）
 
 1. **进入配网窗口**：首次上电（未配置 Wi-Fi）自动开启 3 分钟 BLE 配网广播 `MiniBot`，同时屏幕底部会显示 **6 位数字 PIN**（随时**长按板载 `BOOT` 键 3 秒**也可重新呼出）。
-2. **打开浏览器配网页**：使用桌面 Chrome / Edge 或安卓 Chrome（iPhone 请使用免费浏览器 Bluefy）打开本网站的 **[浏览器蓝牙配网](/setup.html)** 页面：
+2. **打开浏览器配网页**：使用桌面 Chrome / Edge 或安卓 Chrome（iPhone 请使用免费浏览器 Bluefy）打开本网站的 **[浏览器蓝牙配网](/setup)** 页面：
    - 点击「连接 MiniBot」
    - 自动扫描周边 2.4GHz Wi-Fi 并输入密码
    - 可选一并填入 EchoMe / 小智语音服务地址、API Key 与 TLS 证书指纹

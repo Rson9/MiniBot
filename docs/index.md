@@ -11,8 +11,7 @@ hero:
       link: /flash
     - theme: alt
       text: 浏览器蓝牙配网
-      link: /setup.html
-      target: _self
+      link: /setup
     - theme: alt
       text: 快速上手
       link: /guide/getting-started

@@ -21,7 +21,7 @@ export default defineConfig({
       { text: '协议与安全', link: '/guide/protocol' },
       { text: '贡献指南', link: '/guide/contributing' },
       { text: '一键刷机', link: '/flash' },
-      { text: '蓝牙配网', link: '/setup.html', target: '_self' }
+      { text: '蓝牙配网', link: '/setup' }
     ],
     sidebar: [
       {
@@ -30,7 +30,7 @@ export default defineConfig({
           { text: '快速上手', link: '/guide/getting-started' },
           { text: '硬件物料与接线', link: '/guide/hardware' },
           { text: '浏览器一键刷机', link: '/flash' },
-          { text: '浏览器蓝牙配网', link: '/setup.html', target: '_self' }
+          { text: '浏览器蓝牙配网', link: '/setup' }
         ]
       },
       {
