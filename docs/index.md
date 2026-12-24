@@ -14,22 +14,22 @@ hero:
       link: https://github.com/Rson9/MiniBot
 
 features:
-  - icon: ⚡
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>'
     title: 纯 Zig 极简底座
     details: 压缩固件仅 1.05 MB，增量编译约 2 秒。
-  - icon: 🎙️
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>'
     title: 裸机音频与端侧 AI
     details: 裸机 I2S/GDMA，内置 5.5KB INT8 打断检测与离线唤醒。
-  - icon: 🌐
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>'
     title: 自研 TCP/IP + TLS 1.3
     details: 直连 Wi-Fi L2 帧，支持乱序重组、ChaCha20-Poly1305 与证书 Pinning。
-  - icon: 📡
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7 10 10-5 5V2l5 5L7 17"/></svg>'
     title: 蓝牙配网 + mDNS
     details: 浏览器蓝牙扫描 Wi-Fi 配网，联网后直访 minibot.local。
-  - icon: 🔒
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>'
     title: 硬件级加密与鉴权
     details: 6 位随机 Web PIN 鉴权，eFuse 密钥加密存储敏感配置。
-  - icon: 📺
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="5" rx="4"/><line x1="9" y1="10" x2="9" y2="14"/><line x1="15" y1="10" x2="15" y2="14"/></svg>'
     title: 动态表情 + 万能红外
     details: 240×240 程序化大眼表情，内置主流空调、电视与风扇红外库。
 ---

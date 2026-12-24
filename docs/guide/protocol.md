@@ -1,5 +1,7 @@
 # BLE 与语音协议
 
+<FlowDiagram />
+
 ## 1. 商业级 BLE JSON 配网协议
 
 MiniBot 广播名称为 **`MiniBot`**，暴露自定义 GATT Service **`0xFFF0`**：

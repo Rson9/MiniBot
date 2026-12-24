@@ -1,5 +1,7 @@
 # BLE & Voice Protocols
 
+<FlowDiagram en />
+
 ## 1. BLE Provisioning Protocol
 
 MiniBot advertises as **`MiniBot`** with GATT Service **`0xFFF0`**:

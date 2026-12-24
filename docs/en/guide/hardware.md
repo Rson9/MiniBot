@@ -15,6 +15,8 @@ MiniBot uses standard off-the-shelf modules (~$10 total). All pins avoid Octal P
 
 ## Pinout (`src/board.zig`)
 
+<WiringDiagram en />
+
 | Module | Module Pin | ESP32-S3 Pin | Notes |
 | :--- | :--- | :--- | :--- |
 | **ST7789 Display** | `VCC / GND` | `3.3V / GND` | 3.3V only |

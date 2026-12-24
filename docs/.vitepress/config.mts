@@ -3,6 +3,9 @@ import { defineConfig } from 'vitepress'
 export default defineConfig({
   title: 'MiniBot',
   cleanUrls: true,
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }]
+  ],
   vue: {
     template: {
       compilerOptions: {
@@ -11,7 +14,7 @@ export default defineConfig({
     }
   },
   themeConfig: {
-    logo: '/logo.svg',
+    logo: { light: '/logo.svg', dark: '/logo-dark.svg' },
     siteTitle: 'MiniBot',
     socialLinks: [
       { icon: 'github', link: 'https://github.com/Rson9/MiniBot' }

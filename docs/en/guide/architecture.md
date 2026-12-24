@@ -2,6 +2,8 @@
 
 MiniBot is built on a **pure-Zig bare-metal HAL + custom network stack + power-safe KV storage** architecture, retaining only the closed-source Wi-Fi/BLE radio blobs, FreeRTOS kernel, and a ~180-line FFI glue (`src/idf_min.zig`).
 
+<ArchDiagram en />
+
 ## Key Metrics
 
 | Metric | Before (ESP-IDF Heavy) | After (Pure Zig) |
