@@ -40,7 +40,7 @@ zig build preview
 2. **打开浏览器配网页**：使用桌面 Chrome / Edge 或安卓 Chrome（iPhone 请使用免费浏览器 Bluefy）打开本网站的 **[浏览器蓝牙配网](/setup)** 页面：
    - 点击「连接 MiniBot」
    - 自动扫描周边 2.4GHz Wi-Fi 并输入密码
-   - 可选一并填入 EchoMe / 小智语音服务地址、API Key 与 TLS 证书指纹
+   - 可选一并填入 Realtime / 小智语音服务地址、API Key 与 TLS 证书指纹
 3. **进入 Web 控制台**：联网成功后蓝牙自动关闭以释放 2.4GHz 射频。浏览器打开 `http://minibot.local/`，输入屏幕或蓝牙配网时显示的 **6 位 PIN** 解锁，即可调亮度、音量、录制自定义唤醒词与绑定红外家电。
 
 ## 4. 日常交互

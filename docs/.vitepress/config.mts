@@ -15,36 +15,42 @@ export default defineConfig({
   themeConfig: {
     siteTitle: 'MiniBot',
     nav: [
-      { text: '快速上手', link: '/guide/getting-started' },
-      { text: '硬件接线', link: '/guide/hardware' },
-      { text: '技术架构', link: '/guide/architecture' },
-      { text: '协议与安全', link: '/guide/protocol' },
-      { text: '贡献指南', link: '/guide/contributing' },
-      { text: '一键刷机', link: '/flash' },
-      { text: '蓝牙配网', link: '/setup' }
+      { text: '文档', link: '/guide/getting-started' },
+      {
+        text: '工具',
+        items: [
+          { text: '一键刷机', link: '/flash' },
+          { text: '蓝牙配网', link: '/setup' }
+        ]
+      }
     ],
     sidebar: [
       {
-        text: '入门指南',
+        text: '入门',
         items: [
           { text: '快速上手', link: '/guide/getting-started' },
-          { text: '硬件物料与接线', link: '/guide/hardware' },
-          { text: '浏览器一键刷机', link: '/flash' },
-          { text: '浏览器蓝牙配网', link: '/setup' }
+          { text: '硬件接线', link: '/guide/hardware' }
         ]
       },
       {
-        text: '核心设计',
+        text: '设计',
         items: [
-          { text: '纯 Zig 技术架构', link: '/guide/architecture' },
+          { text: '技术架构', link: '/guide/architecture' },
           { text: 'BLE 与语音协议', link: '/guide/protocol' },
-          { text: '安全防线设计', link: '/guide/security' }
+          { text: '安全设计', link: '/guide/security' }
         ]
       },
       {
-        text: '开源社区',
+        text: '社区',
         items: [
-          { text: '贡献指南与规范', link: '/guide/contributing' }
+          { text: '贡献指南', link: '/guide/contributing' }
+        ]
+      },
+      {
+        text: '工具',
+        items: [
+          { text: '一键刷机', link: '/flash' },
+          { text: '蓝牙配网', link: '/setup' }
         ]
       }
     ],

@@ -55,7 +55,7 @@ MiniBot 广播名称为 **`MiniBot`**，暴露自定义 GATT Service **`0xFFF0`*
 
 MiniBot 原生支持两套主流 AI 实时语音协议，均走纯 Zig WebSocket + TLS 1.3：
 
-- **OpenAI Realtime / EchoMe 协议 (`server_proto = 1`)**：
+- **OpenAI Realtime 协议 (`server_proto = 1`)**：
   - 支持 `pipeline`（三段式 ASR+LLM+TTS）与 `realtime`（端到端全双工）模式；
   - 16kHz 麦克风上行 + 24kHz 高清 PCM16 流式播音；
   - 内置 `gorilla/websocket` 4KB `FIN=0` + 0 字节 `FIN=1` 结束续帧完整重组；

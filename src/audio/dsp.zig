@@ -364,7 +364,7 @@ test "AudioFrontEnd detects speech over ambient noise and ignores silence" {
 
 // ======================== 16kHz <-> 24kHz 纯整数线性重采样 ========================
 
-/// 将 16kHz mono PCM16 上采样至 24kHz (精确 2:3 比例，用于 OpenAI Realtime / EchoMe 上行)
+/// 将 16kHz mono PCM16 上采样至 24kHz (精确 2:3 比例，用于 OpenAI Realtime 上行)
 pub fn upsample16kTo24k(in_16k: []const i16, out_24k: []i16) []i16 {
     const out_len = @min((in_16k.len * 3) / 2, out_24k.len);
     if (in_16k.len == 0 or out_len == 0) return out_24k[0..0];

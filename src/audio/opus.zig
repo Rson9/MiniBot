@@ -1,6 +1,6 @@
 //! 精简纯 Zig libopus 封装 (定点模式，零内部 SRAM 占用，状态放 PSRAM)
 //!
-//! 专为小智协议 (XiaoZhi WebSocket / EchoMe /xiaozhi/ws) 设计：
+//! 专为小智协议 (XiaoZhi WebSocket /xiaozhi/ws) 设计：
 //!   - 编码器: 16kHz 单声道 VOIP，60ms 帧 (960 样本)，复杂度 3，24kbps
 //!   - 解码器: 16kHz 单声道，可原生解码服务端发来的 16kHz / 24kHz / 48kHz Opus 帧并直接输出 16kHz PCM16
 

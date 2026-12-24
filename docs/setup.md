@@ -179,33 +179,29 @@ function copyPin() {
 
 <div class="mb-wrap">
   <div class="mb-head">
-    <div class="mb-badge">Web Bluetooth · {{ statusText }}</div>
-    <h1>浏览器蓝牙配网</h1>
-    <p>通过蓝牙为 MiniBot 配置 2.4GHz Wi-Fi 与语音服务，联网后自动关闭蓝牙释放射频。</p>
+    <div class="mb-badge">BLE · {{ statusText }}</div>
+    <h1>蓝牙配网</h1>
+    <p>为 MiniBot 配置 2.4GHz Wi-Fi 与语音服务。</p>
   </div>
   <div v-if="toast" class="mb-toast">{{ toast }}</div>
   <ClientOnly>
     <div class="mb-card">
       <div class="mb-steps">
-        <span :class="{ active: step === 1, done: step > 1 }">1. 连接蓝牙</span>
-        <span :class="{ active: step === 2, done: step > 2 }">2. 配置网络</span>
-        <span :class="{ active: step === 3 }">3. 联网就绪</span>
+        <span :class="{ active: step === 1, done: step > 1 }">1. 连接</span>
+        <span :class="{ active: step === 2, done: step > 2 }">2. 配网</span>
+        <span :class="{ active: step === 3 }">3. 完成</span>
       </div>
       <div v-if="step === 1" class="mb-pane">
         <div v-if="!supported" class="mb-warn">
-          当前浏览器不支持 Web Bluetooth。请使用桌面端 <strong>Chrome / Edge</strong> 或安卓 Chrome（iOS 请使用 Bluefy）。
+          请使用 Chrome / Edge，或 iOS Bluefy。
         </div>
-        <button class="mb-btn-primary" :disabled="!supported" @click="connectBle">搜索并连接 MiniBot</button>
-        <ul class="mb-tips">
-          <li>首次上电会自动开启 3 分钟蓝牙配网；随时长按板载 <code>BOOT</code> 键 3 秒也可重新呼出。</li>
-          <li>配网期间屏幕底部会同步显示 6 位 Web 控制台 PIN 码。</li>
-        </ul>
+        <button class="mb-btn-primary" :disabled="!supported" @click="connectBle">连接 MiniBot</button>
       </div>
       <div v-else-if="step === 2" class="mb-pane">
         <div class="mb-row-head">
-          <span>附近 2.4GHz Wi-Fi</span>
+          <span>附近 Wi-Fi</span>
           <button class="mb-link-btn" :disabled="scanning" @click="scanWifi">
-            {{ scanning ? '扫描中...' : '重新扫描' }}
+            {{ scanning ? '扫描中...' : '刷新' }}
           </button>
         </div>
         <div v-if="aps.length" class="mb-ap-list">
@@ -222,80 +218,76 @@ function copyPin() {
           </button>
         </div>
         <label class="mb-field">
-          <span>Wi-Fi 名称 (仅支持 2.4GHz)</span>
-          <input v-model="ssid" type="text" placeholder="选择上方列表或手动输入" />
+          <span>Wi-Fi 名称</span>
+          <input v-model="ssid" type="text" placeholder="2.4GHz SSID" />
         </label>
         <label class="mb-field">
           <span>Wi-Fi 密码</span>
-          <input v-model="pass" type="password" placeholder="开放网络可留空" />
+          <input v-model="pass" type="password" placeholder="留空表示开放网络" />
         </label>
         <details class="mb-adv">
-          <summary>高级选项：语音服务与 TLS 指纹（可选）</summary>
+          <summary>高级选项</summary>
           <div class="mb-adv-body">
             <div class="mb-seg">
-              <button type="button" :class="{ on: proto === 1 }" @click="proto = 1">EchoMe / Realtime</button>
+              <button type="button" :class="{ on: proto === 1 }" @click="proto = 1">Realtime</button>
               <button type="button" :class="{ on: proto === 0 }" @click="proto = 0">小智协议</button>
             </div>
             <div v-if="proto === 1" class="mb-seg">
-              <button type="button" :class="{ on: rtMode === 0 }" @click="rtMode = 0">三段式 Pipeline</button>
-              <button type="button" :class="{ on: rtMode === 1 }" @click="rtMode = 1">原生全双工</button>
+              <button type="button" :class="{ on: rtMode === 0 }" @click="rtMode = 0">Pipeline</button>
+              <button type="button" :class="{ on: rtMode === 1 }" @click="rtMode = 1">全双工</button>
             </div>
             <label class="mb-field">
               <span>语音服务地址</span>
               <input v-model="serverUrl" type="text" placeholder="ws://192.168.1.8:3000/v1/realtime" />
             </label>
             <label class="mb-field">
-              <span>API Key / Token</span>
-              <input v-model="serverToken" type="password" placeholder="em_..." />
+              <span>API Key</span>
+              <input v-model="serverToken" type="password" placeholder="sk-..." />
             </label>
             <label class="mb-field">
-              <span>TLS 证书 SHA-256 指纹 (可选)</span>
-              <input v-model="certPin" type="text" placeholder="64 位十六进制指纹" />
+              <span>TLS 指纹</span>
+              <input v-model="certPin" type="text" placeholder="SHA-256 (可选)" />
             </label>
           </div>
         </details>
         <div v-if="wifiErr" class="mb-err">{{ wifiErr }}</div>
         <button class="mb-btn-primary" :disabled="sending" @click="sendProvision">
-          {{ sending ? '正在连接 Wi-Fi...' : '连接此 Wi-Fi' }}
+          {{ sending ? '连接中...' : '连接 Wi-Fi' }}
         </button>
       </div>
       <div v-else class="mb-pane">
         <div class="mb-ok">
-          <strong>MiniBot 已接入 {{ connectedSsid || 'Wi-Fi' }}</strong>
-          <span>IP: {{ deviceIp }} · 蓝牙将在 5 秒后自动关闭释放射频</span>
+          <strong>已连接 {{ connectedSsid || 'Wi-Fi' }}</strong>
+          <span>{{ deviceIp }}</span>
         </div>
         <div v-if="webPin" class="mb-pin-box">
           <div>
-            <span>Web 控制台 6 位 PIN</span>
+            <span>控制台 PIN</span>
             <strong>{{ webPin }}</strong>
           </div>
-          <button class="mb-btn-sm" @click="copyPin">复制 PIN</button>
+          <button class="mb-btn-sm" @click="copyPin">复制</button>
         </div>
         <a class="mb-btn-primary mb-btn-link" href="http://minibot.local/" target="_blank" rel="noopener">
-          打开控制台 minibot.local
+          打开 minibot.local
         </a>
         <div class="mb-btn-row">
-          <a class="mb-btn-alt" :href="`http://${deviceIp}/`" target="_blank" rel="noopener">打开 {{ deviceIp }}</a>
+          <a class="mb-btn-alt" :href="`http://${deviceIp}/`" target="_blank" rel="noopener">{{ deviceIp }}</a>
           <button class="mb-btn-alt" @click="step = chrWrite ? 2 : 1">重新配置</button>
         </div>
       </div>
-      <details class="mb-dbg">
-        <summary>蓝牙调试日志</summary>
-        <pre>{{ logs.join('\n') }}</pre>
-      </details>
     </div>
   </ClientOnly>
 </div>
 
 <style scoped>
-.mb-wrap { max-width: 560px; margin: 0 auto; padding: 48px 20px 80px; }
+.mb-wrap { max-width: 520px; margin: 0 auto; padding: 48px 20px 80px; }
 .mb-head { text-align: center; margin-bottom: 28px; }
 .mb-badge {
   display: inline-block; font-size: 12px; font-weight: 600;
   color: var(--vp-c-brand-1); background: var(--vp-c-brand-soft);
   padding: 4px 12px; border-radius: 999px; margin-bottom: 14px;
 }
-.mb-head h1 { font-size: 28px; font-weight: 700; line-height: 1.3; letter-spacing: -0.02em; color: var(--vp-c-text-1); margin: 0 0 10px; }
+.mb-head h1 { font-size: 28px; font-weight: 700; line-height: 1.3; letter-spacing: -0.02em; color: var(--vp-c-text-1); margin: 0 0 8px; }
 .mb-head p { font-size: 15px; color: var(--vp-c-text-2); margin: 0; line-height: 1.6; }
 .mb-toast {
   margin-bottom: 14px; padding: 10px 14px; border-radius: 10px; font-size: 13px; text-align: center;
@@ -311,20 +303,21 @@ function copyPin() {
 .mb-steps .done { color: var(--vp-c-green-1); }
 .mb-pane { display: flex; flex-direction: column; gap: 14px; }
 .mb-row-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--vp-c-text-2); }
-.mb-link-btn { background: none; border: none; color: var(--vp-c-brand-1); font-size: 13px; font-weight: 500; cursor: pointer; padding: 0; }
+.mb-link-btn { background: none; border: none; color: var(--vp-c-brand-1); font-size: 13px; font-weight: 500; cursor: pointer; padding: 4px 0; }
 .mb-link-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .mb-ap-list { max-height: 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
 .mb-ap-item {
-  display: flex; justify-content: space-between; align-items: center; width: 100%;
+  display: flex; justify-content: space-between; align-items: center; width: 100%; box-sizing: border-box;
   padding: 10px 12px; border-radius: 10px; border: 1px solid var(--vp-c-divider);
   background: var(--vp-c-bg); color: var(--vp-c-text-1); font-size: 13.5px; cursor: pointer; text-align: left;
 }
 .mb-ap-item.sel { border-color: var(--vp-c-brand-1); background: var(--vp-c-brand-soft); }
+.mb-ap-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mb-ap-meta { font-size: 12px; color: var(--vp-c-text-3); flex-shrink: 0; margin-left: 8px; }
 .mb-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--vp-c-text-2); }
 .mb-field input {
-  width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg); color: var(--vp-c-text-1); font-size: 14px;
+  width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--vp-c-divider); background: var(--vp-c-bg); color: var(--vp-c-text-1); font-size: 14px;
 }
 .mb-field input:focus { outline: none; border-color: var(--vp-c-brand-1); }
 .mb-adv { border: 1px solid var(--vp-c-divider); border-radius: 10px; padding: 10px 12px; font-size: 13px; color: var(--vp-c-text-2); }
@@ -332,21 +325,22 @@ function copyPin() {
 .mb-adv-body { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
 .mb-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .mb-seg button {
-  padding: 8px 10px; border-radius: 8px; border: 1px solid var(--vp-c-divider);
+  min-height: 38px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--vp-c-divider);
   background: var(--vp-c-bg); color: var(--vp-c-text-2); font-size: 13px; cursor: pointer;
 }
 .mb-seg button.on { border-color: var(--vp-c-brand-1); background: var(--vp-c-brand-soft); color: var(--vp-c-brand-1); font-weight: 600; }
 .mb-btn-primary {
-  width: 100%; appearance: none; border: none; border-radius: 10px;
-  padding: 12px 20px; font-size: 15px; font-weight: 600;
+  width: 100%; min-height: 44px; box-sizing: border-box; appearance: none; border: none; border-radius: 10px;
+  padding: 11px 20px; font-size: 15px; font-weight: 600;
   color: var(--vp-button-brand-text); background: var(--vp-button-brand-bg);
-  cursor: pointer; text-align: center; text-decoration: none; display: block;
+  cursor: pointer; display: flex; align-items: center; justify-content: center; text-decoration: none;
 }
 .mb-btn-primary:hover:not(:disabled) { background: var(--vp-button-brand-hover-bg); }
 .mb-btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
 .mb-btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .mb-btn-alt {
-  display: block; width: 100%; text-align: center; border-radius: 10px; padding: 10px 14px;
+  display: flex; align-items: center; justify-content: center; width: 100%; min-height: 42px;
+  box-sizing: border-box; border-radius: 10px; padding: 10px 14px;
   font-size: 13.5px; font-weight: 500; color: var(--vp-button-alt-text);
   background: var(--vp-button-alt-bg); border: 1px solid var(--vp-c-divider);
   text-decoration: none; cursor: pointer;
@@ -370,25 +364,17 @@ function copyPin() {
 .mb-pin-box strong { font-size: 20px; letter-spacing: 0.14em; font-family: ui-monospace, monospace; color: var(--vp-c-text-1); }
 .mb-warn {
   font-size: 13px; line-height: 1.6; color: var(--vp-c-warning-1);
-  background: var(--vp-c-warning-soft); padding: 10px 14px; border-radius: 10px;
+  background: var(--vp-c-warning-soft); padding: 10px 14px; border-radius: 10px; text-align: center;
 }
 .mb-err {
   font-size: 13px; line-height: 1.6; color: var(--vp-c-danger-1);
   background: var(--vp-c-danger-soft); padding: 10px 14px; border-radius: 10px;
 }
-.mb-tips { margin: 4px 0 0; padding: 0 0 0 18px; font-size: 13px; line-height: 1.7; color: var(--vp-c-text-2); }
-.mb-tips code { font-size: 12px; padding: 1px 5px; border-radius: 4px; background: var(--vp-c-bg-mute); }
-.mb-dbg { margin-top: 18px; font-size: 12px; color: var(--vp-c-text-3); }
-.mb-dbg summary { cursor: pointer; }
-.mb-dbg pre {
-  margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--vp-c-bg);
-  border: 1px solid var(--vp-c-divider); max-height: 140px; overflow: auto;
-  font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
-}
-@media (max-width: 520px) {
+@media (max-width: 640px) {
   .mb-wrap { padding: 28px 16px 64px; }
   .mb-head h1 { font-size: 24px; }
   .mb-card { padding: 18px; }
+  .mb-field input { font-size: 16px; }
   .mb-btn-row { grid-template-columns: 1fr; }
 }
 </style>
