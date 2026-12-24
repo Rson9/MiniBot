@@ -1,200 +1,200 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MiniBot 网页一键刷机 · Web Serial</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>MiniBot · 网页刷机</title>
 <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 <style>
   :root {
-    --bg: #f6f8fa;
-    --card: #ffffff;
-    --text: #111827;
-    --muted: #6b7280;
-    --border: #e5e7eb;
-    --accent: #111827;
-    --accent-hover: #27272a;
-    --ok: #10b981;
-    --warn-bg: #fffbeb;
-    --warn-border: #fde68a;
-    --warn-text: #92400e;
+    --bg: #f6f7f9;
+    --bg-glow: radial-gradient(600px circle at 50% -120px, rgba(56,189,248,.14), transparent 70%);
+    --surface: rgba(255,255,255,.88);
+    --surface-sub: #f1f4f8;
+    --text: #0f172a;
+    --sub: #64748b;
+    --border: rgba(15,23,42,.08);
+    --border-strong: rgba(15,23,42,.14);
+    --accent: #0f172a;
+    --accent-fg: #ffffff;
+    --cyan: #0ea5e9;
+    --green: #10b981;
+    --shadow: 0 20px 50px -20px rgba(15,23,42,.12), 0 1px 3px rgba(15,23,42,.04);
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #080a0f;
+      --bg-glow: radial-gradient(640px circle at 50% -100px, rgba(56,189,248,.16), transparent 70%);
+      --surface: rgba(18,22,31,.82);
+      --surface-sub: #0d1018;
+      --text: #f8fafc;
+      --sub: #94a3b8;
+      --border: rgba(255,255,255,.08);
+      --border-strong: rgba(255,255,255,.15);
+      --accent: #f8fafc;
+      --accent-fg: #090c12;
+      --cyan: #38bdf8;
+      --green: #34d399;
+      --shadow: 0 24px 60px -20px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.05);
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: var(--bg);
-    color: var(--text);
+    margin: 0;
     min-height: 100vh;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding: 32px 16px 64px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", sans-serif;
+    background: var(--bg);
+    background-image: var(--bg-glow);
+    color: var(--text);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
   }
-  .topbar {
-    width: 100%;
-    max-width: 560px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
+  .page {
+    max-width: 480px;
+    margin: 0 auto;
+    padding: 20px 16px 56px;
+  }
+
+  .nav {
+    display: flex; align-items: center; justify-content: space-between;
     margin-bottom: 24px;
-    font-size: 14px;
   }
-  .brand { font-weight: 700; font-size: 16px; color: var(--text); text-decoration: none; display: flex; align-items: center; gap: 8px; }
-  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); display: inline-block; }
-  .nav-links { display: flex; gap: 16px; }
-  .nav-links a { color: var(--muted); text-decoration: none; }
-  .nav-links a:hover { color: var(--text); }
+  .nav-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 13px; font-weight: 500; color: var(--sub); text-decoration: none;
+    padding: 6px 12px; border-radius: 99px;
+    background: var(--surface); border: 1px solid var(--border);
+    backdrop-filter: blur(12px); transition: all .18s;
+  }
+  .nav-pill:hover { color: var(--text); border-color: var(--border-strong); }
+  .chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-size: 12px; font-weight: 600; color: var(--sub);
+    padding: 6px 12px; border-radius: 99px;
+    background: var(--surface); border: 1px solid var(--border);
+    backdrop-filter: blur(12px);
+  }
+  .chip .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+
+  .hero {
+    display: flex; flex-direction: column; align-items: center;
+    text-align: center; margin-bottom: 22px;
+  }
+  .device-shell {
+    width: 124px; height: 124px;
+    border-radius: 30px;
+    padding: 9px;
+    background: linear-gradient(145deg, #222733, #0b0e14);
+    box-shadow: 0 20px 40px -14px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.1), inset 0 1px 1px rgba(255,255,255,.18);
+    margin-bottom: 16px;
+  }
+  .device-screen {
+    width: 100%; height: 100%;
+    border-radius: 22px;
+    background: #000;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .eyes { display: flex; align-items: center; gap: 14px; }
+  .eye {
+    width: 28px; height: 18px; border-radius: 10px;
+    background: #fff;
+    box-shadow: 0 0 14px rgba(255,255,255,.22);
+    animation: blink 4.4s infinite;
+  }
+  @keyframes blink {
+    0%,46%,50%,100% { transform: scaleY(1); }
+    48% { transform: scaleY(.08); }
+  }
+  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
+  .subtitle { margin: 0; font-size: 13.5px; color: var(--sub); }
 
   .card {
-    width: 100%;
-    max-width: 560px;
-    background: var(--card);
+    background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 28px;
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
+    border-radius: 22px;
+    padding: 22px;
+    box-shadow: var(--shadow);
+    backdrop-filter: blur(16px);
   }
-  h1 { font-size: 22px; font-weight: 700; margin-bottom: 8px; }
-  .sub { font-size: 14px; color: var(--muted); line-height: 1.6; margin-bottom: 22px; }
-
-  .specs {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 10px;
-    margin-bottom: 24px;
-  }
-  .spec {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 10px 12px;
-    text-align: center;
-  }
-  .spec .k { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
-  .spec .v { font-size: 13px; font-weight: 600; }
-
-  .flash-box {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 14px;
-    padding: 24px 16px;
-    border: 1.5px dashed var(--border);
+  .meta {
+    display: flex; justify-content: space-between;
+    font-size: 12.5px; color: var(--sub);
+    padding: 10px 14px;
     border-radius: 12px;
-    background: #fafafa;
-    margin-bottom: 22px;
+    background: var(--surface-sub);
+    margin-bottom: 18px;
   }
+  .meta strong { color: var(--text); font-weight: 600; }
+
+  esp-web-install-button { display: block; width: 100%; }
   .btn-primary {
-    appearance: none;
-    border: none;
-    background: var(--accent);
-    color: #fff;
-    font-size: 15px;
-    font-weight: 600;
-    padding: 12px 28px;
-    border-radius: 10px;
-    cursor: pointer;
-    transition: background .15s, transform .1s;
-  }
-  .btn-primary:hover { background: var(--accent-hover); }
-  .btn-primary:active { transform: scale(0.98); }
-  .btn-next {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
     width: 100%;
-    padding: 12px 20px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: #fff;
-    color: var(--text);
-    font-size: 14px;
-    font-weight: 600;
-    text-decoration: none;
-    transition: background .15s, border-color .15s;
+    appearance: none; border: none;
+    background: var(--accent); color: var(--accent-fg);
+    font-size: 15px; font-weight: 600;
+    padding: 13px 20px; border-radius: 14px;
+    cursor: pointer; transition: opacity .15s, transform .1s;
   }
-  .btn-next:hover { background: var(--bg); border-color: #d1d5db; }
+  .btn-primary:hover { opacity: .9; }
+  .btn-primary:active { transform: scale(.985); }
 
-  .warn {
-    background: var(--warn-bg);
-    border: 1px solid var(--warn-border);
-    color: var(--warn-text);
-    border-radius: 10px;
-    padding: 12px 14px;
-    font-size: 13px;
-    line-height: 1.6;
-    margin-bottom: 20px;
+  .btn-secondary {
+    display: block; width: 100%; text-align: center;
+    margin-top: 10px; padding: 11px 16px; border-radius: 14px;
+    border: 1px solid var(--border-strong);
+    color: var(--text); font-size: 13.5px; font-weight: 600;
+    text-decoration: none; transition: background .15s;
   }
+  .btn-secondary:hover { background: var(--surface-sub); }
 
-  .steps { list-style: none; display: flex; flex-direction: column; gap: 12px; margin-bottom: 22px; }
-  .steps li { display: flex; gap: 10px; font-size: 13.5px; line-height: 1.6; color: #374151; }
-  .steps .num {
-    flex-shrink: 0;
-    width: 22px;
-    height: 22px;
-    border-radius: 50%;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    font-size: 12px;
-    font-weight: 700;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+  .note {
+    margin-top: 16px;
+    font-size: 12.5px;
+    color: var(--sub);
+    line-height: 1.65;
   }
-  .unsupported { font-size: 13px; color: #b91c1c; text-align: center; line-height: 1.6; }
-  .footer { margin-top: 20px; font-size: 12px; color: var(--muted); text-align: center; }
-  .footer a { color: var(--muted); }
+  .unsupported {
+    display: block; text-align: center; font-size: 13px;
+    color: #ef4444; padding: 10px 0;
+  }
 </style>
 </head>
 <body>
-  <div class="topbar">
-    <a class="brand" href="/"><span class="brand-dot"></span>MiniBot</a>
-    <div class="nav-links">
-      <a href="/guide/getting-started">文档</a>
-      <a href="/setup.html">蓝牙配网</a>
-      <a href="https://github.com/Rson9/MiniBot" target="_blank" rel="noopener">GitHub</a>
-    </div>
-  </div>
-
-  <div class="card">
-    <h1>⚡ 浏览器一键刷机</h1>
-    <p class="sub">无需安装 Zig、ESP-IDF 或 Python，插上 USB 数据线即可在浏览器直接把最新纯 Zig 固件刷入 <strong>ESP32-S3-N16R8</strong>。</p>
-
-    <div class="specs">
-      <div class="spec"><div class="k">目标芯片</div><div class="v">ESP32-S3-N16R8</div></div>
-      <div class="spec"><div class="k">固件版本</div><div class="v">1.0.0 Pure Zig</div></div>
-      <div class="spec"><div class="k">压缩体积</div><div class="v">~1.05 MB</div></div>
+  <div class="page">
+    <div class="nav">
+      <a class="nav-pill" href="/">← 返回文档</a>
+      <span class="chip"><span class="dot"></span>ESP32-S3-N16R8</span>
     </div>
 
-    <div class="flash-box">
+    <div class="hero">
+      <div class="device-shell">
+        <div class="device-screen">
+          <div class="eyes"><div class="eye"></div><div class="eye"></div></div>
+        </div>
+      </div>
+      <h1>MiniBot 网页刷机</h1>
+      <p class="subtitle">插上 USB 线，在浏览器直接烧录纯 Zig 固件</p>
+    </div>
+
+    <div class="card">
+      <div class="meta">
+        <span>固件 <strong>1.0.0 Pure Zig</strong></span>
+        <span>体积 <strong>1.05 MB</strong></span>
+      </div>
+
       <esp-web-install-button manifest="/firmware/manifest.json">
-        <button slot="activate" class="btn-primary">🔌 连接并一键烧录 MiniBot 固件</button>
-        <span slot="unsupported" class="unsupported">
-          当前浏览器不支持 Web Serial API。<br>请使用桌面端 <strong>Chrome</strong> 或 <strong>Edge</strong> 浏览器打开本页。
-        </span>
-        <span slot="not-allowed" class="unsupported">
-          当前环境禁止访问串口，请确保使用 HTTPS 链接访问。
-        </span>
+        <button slot="activate" class="btn-primary">连接并一键烧录</button>
+        <span slot="unsupported" class="unsupported">请使用桌面 Chrome 或 Edge 浏览器打开</span>
+        <span slot="not-allowed" class="unsupported">需要 HTTPS 环境才能访问串口</span>
       </esp-web-install-button>
-      <div style="font-size:12px;color:var(--muted);">自动烧录 bootloader (0x0) + 分区表 (0x8000) + minibot.bin (0x10000)，约 20 秒</div>
+
+      <a class="btn-secondary" href="/setup.html">刷完后去蓝牙配网 →</a>
+
+      <div class="note">
+        1. 用数据线接开发板 USB 口（未识别可按住 BOOT 键再插线）。<br>
+        2. 首次刷机建议勾选「清除设备数据」，约 20 秒自动重启。
+      </div>
     </div>
-
-    <ol class="steps">
-      <li><span class="num">1</span><span>用支持数据传输的 Type-C 线连接 ESP32-S3 开发板（优先插 <strong>USB/JTAG 口</strong>；如未识别串口，可按住板载 <strong>BOOT</strong> 键不松再插线）。</span></li>
-      <li><span class="num">2</span><span>点击上方按钮，在弹出窗口中选择类似 <code>USB JTAG/serial debug unit</code> 或 <code>usbmodem</code> 的端口，勾选擦除并开始烧录。</span></li>
-      <li><span class="num">3</span><span>烧录完成后板子自动重启、点亮大眼屏幕并开启 3 分钟蓝牙配网窗口，点击下方按钮即可直接配网。</span></li>
-    </ol>
-
-    <div class="warn">
-      <strong>提示：</strong>首次刷机建议勾选「清除设备数据（Erase device）」，确保 Flash KV 分区干净初始化。
-    </div>
-
-    <a class="btn-next" href="/setup.html">下一步：打开浏览器蓝牙配网 →</a>
-  </div>
-
-  <div class="footer">
-    Powered by <a href="https://esphome.github.io/esp-web-tools/" target="_blank" rel="noopener">ESP Web Tools</a> ·
-    <a href="https://github.com/Rson9/MiniBot" target="_blank" rel="noopener">MiniBot (Apache-2.0)</a>
   </div>
 </body>
 </html>

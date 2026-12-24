@@ -7,7 +7,7 @@ hero:
   tagline: 零 LwIP · 零 mbedTLS · 零 NVS · 零 C/C++ 应用代码。从裸机 I2S/GDMA 到 TLS 1.3 与 TCP/IP 协议栈全栈纯 Zig 实现。
   actions:
     - theme: brand
-      text: ⚡ 浏览器一键刷机
+      text: 浏览器一键刷机
       link: /flash.html
       target: _self
     - theme: alt
