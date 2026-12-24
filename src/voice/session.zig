@@ -212,7 +212,7 @@ pub fn runSession(
         const ptt = ptt_pending;
         ptt_pending = false;
 
-        // 待机期间每 ~20 秒发一次 WS PING 保活，防止 EchoMe 60 秒读超时断连；每 16 帧主动让出 1ms 确保 Core 1 IDLE1 喂狗零饥饿
+        // 待机期间每 ~20 秒发一次 WS PING 保活，防止服务端 60 秒读超时断连；每 16 帧主动让出 1ms 确保 Core 1 IDLE1 喂狗零饥饿
         ping_frames += 1;
         if ((ping_frames & 15) == 0) {
             os.sleepMs(1);

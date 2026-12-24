@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <style>
+    rect.bg { fill: #111113; }
+    rect.eye { fill: #ffffff; }
+    @media (prefers-color-scheme: dark) {
+      rect.bg { fill: #fafafa; }
+      rect.eye { fill: #111113; }
+    }
+  </style>
+  <rect class="bg" x="2" y="4" width="28" height="24" rx="7"/>
+  <rect class="eye" x="9.5" y="11.5" width="4" height="9" rx="2"/>
+  <rect class="eye" x="18.5" y="11.5" width="4" height="9" rx="2"/>
+</svg>
