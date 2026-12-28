@@ -2,6 +2,10 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
+    const board_name = b.option([]const u8, "board", "目标开发板配置 (默认 esp32s3_n16r8，可选 esp32s3_devkitc)") orelse "esp32s3_n16r8";
+
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "board_name", board_name);
 
     // 固定目标：ESP32-S3 (Xtensa LX7)
     const target = b.resolveTargetQuery(.{
@@ -18,6 +22,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    app_mod.addOptions("build_options", build_options);
     const app_obj = b.addObject(.{
         .name = "app_zig",
         .root_module = app_mod,
