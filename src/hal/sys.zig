@@ -2,14 +2,14 @@
 //! 零 ESP-IDF 依赖，替代 esp_reset_reason / esp_restart。
 
 const builtin = @import("builtin");
+const chip = @import("chip.zig").active;
 
 const is_esp = builtin.os.tag == .freestanding;
 
-const rtc_cntl_base: usize = 0x6000_8000;
-const reg_options0: *volatile u32 = @ptrFromInt(rtc_cntl_base + 0x00);
-const reg_reset_state: *volatile u32 = @ptrFromInt(rtc_cntl_base + 0x38);
+const reg_options0: *volatile u32 = @ptrFromInt(chip.reg_sw_reset);
+const reg_reset_state: *volatile u32 = @ptrFromInt(chip.reg_reset_state);
 
-const bit_sw_sys_rst: u32 = 1 << 31;
+const bit_sw_sys_rst: u32 = chip.bit_sw_sys_rst;
 
 /// 读取 CPU0 硬件复位原因码 (soc/reset_reasons.h)
 pub fn resetReasonCode() u8 {

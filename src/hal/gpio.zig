@@ -1,9 +1,11 @@
 //! ESP32-S3 纯 Zig 裸机 GPIO 驱动 (零依赖，直接操作硅片 MMIO 寄存器)
 //! 参考: ESP32-S3 Technical Reference Manual (GPIO @ 0x6000_4000, IO_MUX @ 0x6000_9000)
 
-const gpio_base: usize = 0x6000_4000;
-const io_mux_base: usize = 0x6000_9000;
-const sig_gpio_out_idx: u32 = 256;
+const chip = @import("chip.zig").active;
+
+const gpio_base: usize = chip.gpio_base;
+const io_mux_base: usize = chip.io_mux_base;
+const sig_gpio_out_idx: u32 = chip.sig_gpio_out_idx;
 
 const reg_out_w1ts: *volatile u32 = @ptrFromInt(gpio_base + 0x08);
 const reg_out_w1tc: *volatile u32 = @ptrFromInt(gpio_base + 0x0C);
@@ -58,8 +60,8 @@ pub const Pin = struct {
             .mcu_sel = 1,
         };
         pin.funcOutSel().* = signal_idx;
-        if (num < 32) {
-            reg_enable_w1ts.* = @as(u32, 1) << @intCast(num);
+        if (num < 32 or !chip.has_gpio_high_bank) {
+            reg_enable_w1ts.* = @as(u32, 1) << @intCast(num & 31);
         } else {
             reg_enable1_w1ts.* = @as(u32, 1) << @intCast(num - 32);
         }
@@ -69,8 +71,8 @@ pub const Pin = struct {
     /// 将引脚配置为纯 GPIO 输入（支持内部上拉/下拉）
     pub fn initInput(num: u6, pull: Pull) Pin {
         const pin = Pin{ .num = num };
-        if (num < 32) {
-            reg_enable_w1tc.* = @as(u32, 1) << @intCast(num);
+        if (num < 32 or !chip.has_gpio_high_bank) {
+            reg_enable_w1tc.* = @as(u32, 1) << @intCast(num & 31);
         } else {
             reg_enable1_w1tc.* = @as(u32, 1) << @intCast(num - 32);
         }
@@ -94,8 +96,8 @@ pub const Pin = struct {
 
     /// 单指令原子置高电平
     pub inline fn setHigh(self: Pin) void {
-        if (self.num < 32) {
-            reg_out_w1ts.* = @as(u32, 1) << @intCast(self.num);
+        if (self.num < 32 or !chip.has_gpio_high_bank) {
+            reg_out_w1ts.* = @as(u32, 1) << @intCast(self.num & 31);
         } else {
             reg_out1_w1ts.* = @as(u32, 1) << @intCast(self.num - 32);
         }
@@ -103,8 +105,8 @@ pub const Pin = struct {
 
     /// 单指令原子置低电平
     pub inline fn setLow(self: Pin) void {
-        if (self.num < 32) {
-            reg_out_w1tc.* = @as(u32, 1) << @intCast(self.num);
+        if (self.num < 32 or !chip.has_gpio_high_bank) {
+            reg_out_w1tc.* = @as(u32, 1) << @intCast(self.num & 31);
         } else {
             reg_out1_w1tc.* = @as(u32, 1) << @intCast(self.num - 32);
         }
@@ -116,8 +118,8 @@ pub const Pin = struct {
 
     /// 单指令读取引脚电平
     pub inline fn read(self: Pin) bool {
-        if (self.num < 32) {
-            return ((reg_in.* >> @intCast(self.num)) & 1) != 0;
+        if (self.num < 32 or !chip.has_gpio_high_bank) {
+            return ((reg_in.* >> @intCast(self.num & 31)) & 1) != 0;
         } else {
             return ((reg_in1.* >> @intCast(self.num - 32)) & 1) != 0;
         }

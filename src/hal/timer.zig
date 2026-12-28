@@ -2,10 +2,11 @@
 //! 零 ESP-IDF 依赖，替代 esp_timer_get_time。
 
 const builtin = @import("builtin");
+const chip = @import("chip.zig").active;
 
 const is_esp = builtin.os.tag == .freestanding;
 
-const systimer_base: usize = 0x6002_3000;
+const systimer_base: usize = chip.systimer_base;
 const reg_unit0_op: *volatile u32 = @ptrFromInt(systimer_base + 0x04);
 const reg_unit0_hi: *volatile u32 = @ptrFromInt(systimer_base + 0x40);
 const reg_unit0_lo: *volatile u32 = @ptrFromInt(systimer_base + 0x44);
