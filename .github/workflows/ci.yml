@@ -65,6 +65,9 @@ jobs:
           zig test src/board.zig
           zig test src/hal/chip.zig
           zig test src/hal/rng.zig
+          zig test src/sched/tcb.zig
+          zig test src/sched/context.zig
+          zig test src/sched/scheduler.zig
           zig test src/audio/dsp.zig
           zig test src/hal/i2s.zig
           zig test src/net/proto.zig

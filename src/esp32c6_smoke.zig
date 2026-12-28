@@ -9,6 +9,7 @@ const timer = @import("hal/timer.zig");
 const rng = @import("hal/rng.zig");
 const sys = @import("hal/sys.zig");
 const proto = @import("net/proto.zig");
+const sched = @import("sched/scheduler.zig");
 
 comptime {
     if (board.capabilities.chip != .esp32c6) {
@@ -19,6 +20,11 @@ comptime {
     }
 }
 
+fn c6DummyTask(_: ?*anyopaque) callconv(.c) void {}
+
+var c6_sched = sched.Scheduler.init();
+var c6_stack: [512]u8 align(16) = @splat(0);
+
 export fn minibot_c6_smoke() u32 {
     const pin = gpio.Pin.initOutput(@intCast(board.display.pin_dc));
     pin.setHigh();
@@ -28,9 +34,13 @@ export fn minibot_c6_smoke() u32 {
         @intCast(board.display.pin_cs),
     );
     bus.write(&.{ 0x11, 0x29 });
+    _ = c6_sched.spawn("c6", c6DummyTask, null, &c6_stack, 5, .core0) catch 0;
+    const tid = c6_sched.schedule(0) orelse 0;
+    var old_sp: usize = 0;
+    sched.context.switchContext(&old_sp, c6_sched.tasks[tid].sp);
     const ts = timer.nowMs();
     const rnd = rng.nextU32();
     const csum = proto.checksum(&.{ 0x45, 0x00, 0x00, 0x1C });
     const reason = sys.resetReasonCode();
-    return ts ^ rnd ^ @as(u32, csum) ^ @as(u32, reason);
+    return ts ^ rnd ^ @as(u32, csum) ^ @as(u32, reason) ^ @as(u32, tid);
 }

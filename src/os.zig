@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const hal_timer = @import("hal/timer.zig");
+pub const sched = @import("sched/scheduler.zig");
 
 const is_esp = builtin.os.tag == .freestanding;
 
