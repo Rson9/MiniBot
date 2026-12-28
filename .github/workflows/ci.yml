@@ -63,11 +63,13 @@ jobs:
       - name: Run pure-Zig host unit tests
         run: |
           zig test src/board.zig
+          zig test src/os.zig
           zig test src/hal/chip.zig
           zig test src/hal/rng.zig
           zig test src/sched/tcb.zig
           zig test src/sched/context.zig
           zig test src/sched/scheduler.zig
+          zig test src/sched/osi.zig
           zig test src/audio/dsp.zig
           zig test src/hal/i2s.zig
           zig test src/net/proto.zig
@@ -81,7 +83,8 @@ jobs:
       - name: Build ESP32-S3 release firmware
         run: |
           zig build -Drelease=true -Dboard=esp32s3_devkitc
-          zig build -Drelease=true -Dboard=esp32s3_n16r8
+          zig build -Drelease=true -Dboard=esp32s3_n16r8 -Dsched=native
+          zig build -Drelease=true -Dboard=esp32s3_n16r8 -Dsched=freertos
           BIN_SIZE=$(stat -c%s zig-out/minibot.bin)
           echo "minibot.bin size: ${BIN_SIZE} bytes"
           if [ "$BIN_SIZE" -gt 2097152 ]; then

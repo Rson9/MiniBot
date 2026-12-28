@@ -1,13 +1,24 @@
-//! 纯 Zig 轻量双核运行时抽象层 (ESP32-S3 Xtensa LX7)
-//! 统一封装任务调度、单调微秒时钟与轻量原子自旋锁，彻底隔离底层 RTOS 绑定，
-//! 所有业务模块不再直接依赖 imports/rtos.zig。
+//! 纯 Zig 轻量双核运行时抽象层 (ESP32-S3 Xtensa LX7 / ESP32-C6 RISC-V)
+//! 统一封装任务调度、单调微秒时钟与轻量原子自旋锁；
+//! 支持通过 `zig build -Dsched=freertos|native` 编译期切换底层调度后端。
 
 const std = @import("std");
 const builtin = @import("builtin");
 const hal_timer = @import("hal/timer.zig");
 pub const sched = @import("sched/scheduler.zig");
+pub const osi = @import("sched/osi.zig");
 
 const is_esp = builtin.os.tag == .freestanding;
+
+pub const Backend = enum {
+    freertos,
+    native,
+};
+
+pub const backend: Backend = if (builtin.is_test)
+    .freertos
+else
+    @field(Backend, @import("build_options").sched_backend);
 
 pub const TaskFn = *const fn (?*anyopaque) callconv(.c) void;
 pub const TaskHandle = *anyopaque;
@@ -18,7 +29,7 @@ pub const Core = enum(i32) {
     any = 0x7FFF_FFFF,
 };
 
-const rt = if (is_esp) struct {
+const rt = if (is_esp and backend == .freertos) struct {
     const tick_rate_hz: u32 = 100; // CONFIG_FREERTOS_HZ = 100 (10ms/tick)
     const notify_increment: i32 = 2; // FreeRTOS eIncrement
     extern fn vTaskDelay(ticks: u32) void;
@@ -46,31 +57,64 @@ const rt = if (is_esp) struct {
     ) i32;
 } else struct {};
 
+const native_rt = if (backend == .native) struct {
+    var runtime = osi.OsiRuntime.init();
+    var stacks: [8][4096]u8 align(16) = undefined;
+    var next_stack: usize = 0;
+
+    fn taskIdFromHandle(h: TaskHandle) sched.tcb.TaskId {
+        return @intCast(@intFromPtr(h) - 1);
+    }
+
+    fn handleFromTaskId(id: sched.tcb.TaskId) TaskHandle {
+        return @ptrFromInt(@as(usize, id) + 1);
+    }
+} else struct {};
+
 pub fn msToTicks(ms: u32) u32 {
-    if (!is_esp or ms == 0) return 0;
+    if (!is_esp or ms == 0 or backend != .freertos) return 0;
     return @max(@as(u32, 1), (ms * rt.tick_rate_hz + 999) / 1000);
 }
 
 pub fn sleepMs(ms: u32) void {
     if (!is_esp) return;
-    rt.vTaskDelay(msToTicks(ms));
+    if (comptime backend == .freertos) {
+        rt.vTaskDelay(msToTicks(ms));
+    } else {
+        const now = hal_timer.nowUs();
+        native_rt.runtime.sched.sleepUs(0, now, @as(u64, ms) * 1000);
+        _ = native_rt.runtime.sched.schedule(0);
+    }
 }
 
 pub fn currentTask() ?TaskHandle {
     if (!is_esp) return null;
-    return rt.xTaskGetCurrentTaskHandle();
+    if (comptime backend == .freertos) {
+        return rt.xTaskGetCurrentTaskHandle();
+    } else {
+        const id = native_rt.runtime.sched.current[0] orelse return null;
+        return native_rt.handleFromTaskId(id);
+    }
 }
 
 /// 立即唤醒目标任务（零 10ms tick 轮询等待；非阻塞、可用于回调线程）
 pub fn notify(task: TaskHandle) void {
     if (!is_esp) return;
-    _ = rt.xTaskGenericNotify(task, 0, 0, rt.notify_increment, null);
+    if (comptime backend == .freertos) {
+        _ = rt.xTaskGenericNotify(task, 0, 0, rt.notify_increment, null);
+    } else {
+        native_rt.runtime.sched.notify(native_rt.taskIdFromHandle(task));
+    }
 }
 
 /// 阻塞等待任务通知（收到 notify 立即返回 true，超时返回 false）
 pub fn waitNotify(timeout_ms: u32) bool {
     if (!is_esp) return false;
-    return rt.ulTaskGenericNotifyTake(0, 1, msToTicks(timeout_ms)) > 0;
+    if (comptime backend == .freertos) {
+        return rt.ulTaskGenericNotifyTake(0, 1, msToTicks(timeout_ms)) > 0;
+    } else {
+        return native_rt.runtime.sched.waitNotify(0, hal_timer.nowUs(), @as(u64, timeout_ms) * 1000);
+    }
 }
 
 /// 轻量单等待者事件槽（避免 10ms tick 轮询抖动）
@@ -104,8 +148,23 @@ pub fn spawn(entry: TaskFn, name: [*:0]const u8, stack_bytes: u32, prio: u32) !v
 
 pub fn spawnPinned(entry: TaskFn, name: [*:0]const u8, stack_bytes: u32, prio: u32, core: Core) !void {
     if (!is_esp) return;
-    if (rt.xTaskCreatePinnedToCore(entry, name, stack_bytes, null, prio, null, @backingInt(core)) != 1) {
-        return error.TaskCreateFailed;
+    if (comptime backend == .freertos) {
+        if (rt.xTaskCreatePinnedToCore(entry, name, stack_bytes, null, prio, null, @backingInt(core)) != 1) {
+            return error.TaskCreateFailed;
+        }
+    } else {
+        if (native_rt.next_stack >= native_rt.stacks.len) return error.TaskCreateFailed;
+        const stk = &native_rt.stacks[native_rt.next_stack];
+        native_rt.next_stack += 1;
+        const aff: sched.tcb.CoreAffinity = switch (core) {
+            .core0 => .core0,
+            .core1 => .core1,
+            .any => .any,
+        };
+        const p: u5 = @intCast(@min(prio, 31));
+        _ = native_rt.runtime.sched.spawn(std.mem.span(name), entry, null, stk, p, aff) catch {
+            return error.TaskCreateFailed;
+        };
     }
 }
 
