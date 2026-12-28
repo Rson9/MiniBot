@@ -1,14 +1,10 @@
-//! ESP32-S3 纯 Zig 裸机 RMT 红外发射驱动 (RMT @ 0x6001_6000, RAM @ 0x6001_6800)
+//! 纯 Zig 裸机 RMT 红外收发驱动（零硬编码地址，经由 hal/chip.zig 分发）
 //! 零 ESP-IDF 依赖：直接配置 38kHz 硬件载波与 RMT 专用硬件内存
 
 const gpio = @import("gpio.zig");
+const chip = @import("chip.zig").active;
 
-const system_base: usize = 0x600C_0000;
-const reg_perip_clk_en0: *volatile u32 = @ptrFromInt(system_base + 0x18);
-const reg_perip_rst_en0: *volatile u32 = @ptrFromInt(system_base + 0x20);
-const bit_rmt_clk: u32 = 1 << 9;
-
-const rmt_base: usize = 0x6001_6000;
+const rmt_base: usize = chip.rmt_base;
 const reg_ch0_conf0: *volatile u32 = @ptrFromInt(rmt_base + 0x20);
 const reg_ch4_conf0: *volatile u32 = @ptrFromInt(rmt_base + 0x30);
 const reg_ch4_conf1: *volatile u32 = @ptrFromInt(rmt_base + 0x34);
@@ -18,13 +14,13 @@ const reg_int_clr: *volatile u32 = @ptrFromInt(rmt_base + 0x7C);
 const reg_ch0_carrier_duty: *volatile u32 = @ptrFromInt(rmt_base + 0x80);
 const reg_sys_conf: *volatile u32 = @ptrFromInt(rmt_base + 0xC0);
 
-/// ESP32-S3 RMT Channel 0 (TX) & Channel 4 (RX) 硬件 RAM 地址（各 4 块 = 192 个符号）
+/// RMT Channel 0 (TX) & Channel 4 (RX) 硬件 RAM 地址（各 4 块 = 192 个符号）
 const rmt_ch0_ram: [*]volatile u32 = @ptrFromInt(rmt_base + 0x800);
 const rmt_ch4_ram: [*]volatile u32 = @ptrFromInt(rmt_base + 0x800 + 4 * 48 * 4);
 pub const max_symbols: usize = 192;
 
-const sig_rmt_out0: u32 = 81;
-const sig_rmt_in0: u32 = 81;
+const sig_rmt_out0: u32 = chip.sig_rmt_out0;
+const sig_rmt_in0: u32 = chip.sig_rmt_in0;
 
 /// ESP32-S3 RMT 硬件原生 32-bit 脉宽符号 (1 tick = 1 us)
 pub const Symbol = packed struct(u32) {
@@ -38,9 +34,7 @@ pub const RmtTx = struct {
     /// 初始化 RMT Channel 0：1 MHz (1us/tick) + 38kHz (33% 占空比) 硬件载波
     pub fn init(pin_tx: u6, carrier_hz: u32) RmtTx {
         // 1. 打开 RMT 外设时钟并复位
-        reg_perip_clk_en0.* |= bit_rmt_clk;
-        reg_perip_rst_en0.* |= bit_rmt_clk;
-        reg_perip_rst_en0.* &= ~bit_rmt_clk;
+        chip.enableRmtClock();
 
         // 2. 通过 GPIO Matrix 将 RMT_SIG_OUT0 路由到发射引脚
         _ = gpio.Pin.routeOutputSignal(pin_tx, sig_rmt_out0);

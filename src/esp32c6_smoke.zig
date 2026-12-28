@@ -5,6 +5,8 @@ const board = @import("board.zig");
 const chip = @import("hal/chip.zig");
 const gpio = @import("hal/gpio.zig");
 const spi = @import("hal/spi.zig");
+const pwm = @import("hal/pwm.zig");
+const rmt = @import("hal/rmt.zig");
 const timer = @import("hal/timer.zig");
 const rng = @import("hal/rng.zig");
 const sys = @import("hal/sys.zig");
@@ -38,6 +40,10 @@ export fn minibot_c6_smoke() u32 {
         @intCast(board.display.pin_cs),
     );
     bus.write(&.{ 0x11, 0x29 });
+    pwm.initBacklight(@intCast(board.display.pin_blk));
+    pwm.setPercent(80);
+    _ = rmt.RmtTx.init(@intCast(board.ir.pin_tx), board.ir.carrier_hz);
+    const chip_id = sys.readChipId();
     _ = c6_sched.spawn("c6", c6DummyTask, null, &c6_stack, 5, .core0) catch 0;
     const tid = c6_sched.schedule(0) orelse 0;
     var old_sp: usize = 0;
@@ -46,5 +52,5 @@ export fn minibot_c6_smoke() u32 {
     const rnd = rng.nextU32();
     const csum = proto.checksum(&.{ 0x45, 0x00, 0x00, 0x1C });
     const reason = sys.resetReasonCode();
-    return ts ^ rnd ^ @as(u32, csum) ^ @as(u32, reason) ^ @as(u32, tid);
+    return ts ^ rnd ^ @as(u32, csum) ^ @as(u32, reason) ^ @as(u32, tid) ^ @as(u32, chip_id[0]);
 }
