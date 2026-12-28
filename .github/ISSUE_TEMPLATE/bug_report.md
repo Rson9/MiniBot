@@ -11,7 +11,7 @@ labels: bug
 - 开发板型号（如 ESP32-S3-N16R8）：
 - 音频模块（如 ICS-43434 + MAX98357A / 二合一模块）：
 - 固件分支或 Commit：
-- 语音后端（EchoMe / 小智 / OpenAI Realtime）：
+- 语音后端（OpenAI Realtime / 小智协议）：
 
 ## 复现步骤
 1. ...

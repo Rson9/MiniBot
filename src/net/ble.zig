@@ -6,7 +6,7 @@
 //!       * JSON 配网指令 (Web Bluetooth / 微信小程序 / 手机 BLE 工具):
 //!           {"cmd":"scan"}
 //!           {"cmd":"status"}
-//!           {"cmd":"provision","ssid":"...","pass":"...","server_url":"ws://...","server_token":"em_...","server_proto":1,"realtime_mode":0}
+//!           {"cmd":"provision","ssid":"...","pass":"...","server_url":"ws://...","server_token":"sk-...","server_proto":1,"realtime_mode":0}
 //!   - 0xFFF2 (Read + Notify):
 //!       * 实时推送/读取 JSON 状态: {"state":"connected","ip":"192.168.1.5","ssid":"...","mac":"...","url":"http://192.168.1.5/"}
 //!       * 扫描结果推送: {"state":"scan_done","aps":[{"s":"SSID","r":-52,"o":false},...]}

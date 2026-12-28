@@ -1,4 +1,4 @@
-//! OpenAI / EchoMe / MOSS-Live Realtime WebSocket 协议处理与 Function Calling
+//! OpenAI Realtime WebSocket 协议处理与 Function Calling
 
 const std = @import("std");
 const config = @import("../storage/config.zig");
@@ -281,7 +281,7 @@ pub fn handleRealtimeJson(
                 if (rx_audio_chunks.* == 1) {
                     log.info("收到首包 TTS 音频 ({d} 字节 24kHz PCM)，开始播音", .{dec_len});
                 }
-                // Realtime / EchoMe 下行固定 24kHz PCM16 -> 原地降采样至 16kHz 播放
+                // Realtime 下行固定 24kHz PCM16 -> 原地降采样至 16kHz 播放
                 const samples_24k = pcm_out[0 .. dec_len / 2];
                 const samples_16k = dsp.downsample24kTo16k(samples_24k, pcm_out);
                 playRawPcmBytes(std.mem.sliceAsBytes(samples_16k));

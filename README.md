@@ -9,7 +9,7 @@
 
 零 CMake、零 Kconfig、零 LwIP、零 `esp_driver_i2s` / `esp_http_server` / `esp_transport` / NVS 应用层依赖，实机压缩固件仅 **1.05 MB**，全仓 `src/**/*.zig` 严格控制在 **≤ 500 行/文件**，日常增量编译 **~2 秒出固件**。
 
-📖 **在线文档与浏览器蓝牙配网**：[minibot-docs.pages.dev](https://minibot-docs.pages.dev/) ｜ [一键 BLE 配网页](https://minibot-docs.pages.dev/setup.html)
+📖 **在线文档与浏览器工具**：[minibot-docs.pages.dev](https://minibot-docs.pages.dev/) ｜ [一键刷机](https://minibot-docs.pages.dev/flash) ｜ [蓝牙配网](https://minibot-docs.pages.dev/setup)
 
 ---
 
@@ -23,7 +23,7 @@
   - **声学前端（`dsp.zig`）**：HPF 去直流 + 160ms 对齐 `RefRing` + NLMS 回声消除。
 - **双协议 AI 语音客户端（`src/voice/`）**：基于纯 Zig TLS 1.3 + WebSocket 支持 `ws://` / `wss://`，内置 **小智协议（Xiaozhi WebSocket + MCP）** 与 **OpenAI Realtime（24kHz PCM16 + 原生 Function Calling）**，支持表情联动、红外指令执行与热重连。
 - **商业同款纯 BLE 配网 & 安全加固（`src/storage/` + `src/web/`）**：
-  - 首次开机或长按 `BOOT` 键 3 秒自动开启 3 分钟 BLE 配网窗口，浏览器打开 [setup.html](https://minibot-docs.pages.dev/setup.html) 即可扫码/扫描附近 Wi-Fi 配网；
+  - 首次开机或长按 `BOOT` 键 3 秒自动开启 3 分钟 BLE 配网窗口，浏览器打开 [minibot-docs.pages.dev/setup](https://minibot-docs.pages.dev/setup) 即可扫描附近 Wi-Fi 配网；
   - 局域网访问 `http://minibot.local/`，强制 **6 位随机 Web PIN 鉴权**，支持 TLS 证书指纹 Pinning；
   - 纯 Zig **2×12KB A/B 双区掉电安全 Flash KV**，Wi-Fi 密码与 API Token 经 **eFuse 硬件密钥 + ChaCha20-Poly1305** 密文落盘。
 - **程序化动态表情 & 万能红外库**：黑白极简几何大眼（9 种表情 + 平滑 Lerp），支持格力/美的/海尔/小米/奥克斯/大金等主流空调、电视与风扇红外控制。
@@ -34,7 +34,7 @@
 
 ```text
 ├── build.zig                # 纯 Zig 构建、烧录、预览与 SDK 同步脚本
-├── docs/                    # VitePress 文档站与浏览器 Web Bluetooth 配网页 (setup.html)
+├── docs/                    # VitePress 文档站、浏览器一键刷机 (/flash) 与蓝牙配网 (/setup)
 ├── src/
 │   ├── app.zig              # 主循环（30 FPS 表情渲染、按键/触摸、业务调度）
 │   ├── board.zig            # ESP32-S3-N16R8 引脚与硬件参数总表
@@ -81,7 +81,7 @@ zig build preview
 
 ### 首次蓝牙配网
 1. 上电后（或随时**长按板载 `BOOT` 键 3 秒**），屏幕提示进入 BLE 配网并显示 6 位配对/Web PIN 码。
-2. 用电脑 Chrome / Edge 打开 [minibot-docs.pages.dev/setup.html](https://minibot-docs.pages.dev/setup.html)，点击连接 **`MiniBot`**，选择家庭 **2.4GHz** Wi-Fi 并输入密码（也可同步填入语音服务地址与 Token）。
+2. 用电脑 Chrome / Edge 打开 [minibot-docs.pages.dev/setup](https://minibot-docs.pages.dev/setup)，点击连接 **`MiniBot`**，选择家庭 **2.4GHz** Wi-Fi 并输入密码（也可同步填入语音服务地址与 Token）。
 3. 连网成功后自动关闭 BLE 省电，局域网浏览器访问 `http://minibot.local/` 输入屏幕 PIN 码即可管理设备。
 
 ---

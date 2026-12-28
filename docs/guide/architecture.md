@@ -2,6 +2,8 @@
 
 MiniBot 从最初的 ESP-IDF 绑定原型演进为 **100% 纯 Zig 裸机外设 + 自研协议栈 + 自研掉电安全存储** 架构，仅保留闭源 Wi-Fi/BLE 射频库、FreeRTOS 内核与 SPI Flash/RMT 最小 FFI 胶水（`src/idf_min.zig` 约 180 行）。
 
+<ArchDiagram />
+
 ## 重构前后核心指标对比
 
 | 指标 | 重构前（重度依赖 ESP-IDF） | 重构后（纯 Zig 自研底座） |

@@ -64,4 +64,4 @@ zig build --release=safe
 
 - **多开发板支持**：拆分 `boards/` 配置目录，支持立创实战派、Waveshare 等更多 ESP32-S3 开发板；
 - **第二颗芯片验证**：将 `src/hal/` 抽象为 `comptime` 芯片接口，探索 ESP32-C6（RISC-V）移植；
-- **生态配套**：EchoMe 一键蓝牙配网集成、微信小程序 BLE 配网壳、Web Serial 浏览器一键烧录。
+- **生态配套**：微信小程序 BLE 配网壳、Web Serial 浏览器一键烧录、更多 Realtime 服务端适配。
