@@ -3,9 +3,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const chip = @import("chip.zig").active;
 
 const is_esp = builtin.os.tag == .freestanding;
-const reg_wdev_rnd: *volatile u32 = @ptrFromInt(0x6003_507C);
+const reg_wdev_rnd: *volatile u32 = @ptrFromInt(chip.rng_data_reg);
 
 /// 读取一个 32-bit 硬件真随机数
 pub fn nextU32() u32 {

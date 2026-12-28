@@ -3,13 +3,9 @@
 
 const std = @import("std");
 const gpio = @import("gpio.zig");
+const chip = @import("chip.zig").active;
 
-const system_base: usize = 0x600C_0000;
-const reg_perip_clk_en0: *volatile u32 = @ptrFromInt(system_base + 0x18);
-const reg_perip_rst_en0: *volatile u32 = @ptrFromInt(system_base + 0x20);
-const bit_spi2_clk: u32 = 1 << 6;
-
-const spi2_base: usize = 0x6002_4000;
+const spi2_base: usize = chip.spi2_base;
 const reg_cmd: *volatile u32 = @ptrFromInt(spi2_base + 0x00);
 const reg_ctrl: *volatile u32 = @ptrFromInt(spi2_base + 0x08);
 const reg_clock: *volatile u32 = @ptrFromInt(spi2_base + 0x0C);
@@ -20,9 +16,9 @@ const reg_misc: *volatile u32 = @ptrFromInt(spi2_base + 0x20);
 const reg_w0: [*]volatile u32 = @ptrFromInt(spi2_base + 0x98);
 const reg_clk_gate: *volatile u32 = @ptrFromInt(spi2_base + 0xE8);
 
-const sig_fspiclk_out: u32 = 101;
-const sig_fspid_out: u32 = 103;
-const sig_fspics0_out: u32 = 110;
+const sig_fspiclk_out: u32 = chip.sig_fspiclk_out;
+const sig_fspid_out: u32 = chip.sig_fspid_out;
+const sig_fspics0_out: u32 = chip.sig_fspics0_out;
 
 const bit_cmd_update: u32 = 1 << 23;
 const bit_cmd_usr: u32 = 1 << 24;
@@ -31,10 +27,8 @@ const bit_user_usr_mosi: u32 = 1 << 27;
 pub const Spi2 = struct {
     /// 初始化 SPI2 为 40MHz Mode 0 单向高速 MOSI 主机（专为 ST7789 彩屏优化）
     pub fn init(pin_sclk: u6, pin_mosi: u6, pin_cs: ?u6) Spi2 {
-        // 1. 打开 SPI2 外设时钟并复位一次
-        reg_perip_clk_en0.* |= bit_spi2_clk;
-        reg_perip_rst_en0.* |= bit_spi2_clk;
-        reg_perip_rst_en0.* &= ~bit_spi2_clk;
+        // 1. 打开 SPI2 外设时钟并复位一次（按芯片自动分发 SYSTEM / PCR）
+        chip.enableSpi2Clock();
 
         // 2. 通过 GPIO Matrix 路由 SPI2 信号到引脚
         _ = gpio.Pin.routeOutputSignal(pin_sclk, sig_fspiclk_out);

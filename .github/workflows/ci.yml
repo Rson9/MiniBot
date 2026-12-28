@@ -63,12 +63,17 @@ jobs:
       - name: Run pure-Zig host unit tests
         run: |
           zig test src/board.zig
+          zig test src/hal/chip.zig
+          zig test src/hal/rng.zig
           zig test src/audio/dsp.zig
           zig test src/hal/i2s.zig
           zig test src/net/proto.zig
           zig test src/net/tcp.zig
           zig test src/net/mdns.zig
           zig test src/storage/kv.zig
+
+      - name: Verify ESP32-C6 (RISC-V) HAL cross-compilation
+        run: zig build check-c6
 
       - name: Build ESP32-S3 release firmware
         run: |

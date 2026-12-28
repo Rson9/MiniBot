@@ -131,4 +131,27 @@ pub fn build(b: *std.Build) void {
     }
     const update_idf_step = b.step("update-idf", "纯 Zig 工具：同步或升级 ESP-IDF（例: zig build update-idf -Didf=v6.2.0）");
     update_idf_step.dependOn(&sync_run.step);
+
+    // 7. `zig build check-c6` 验证多芯片 HAL + Core 在 ESP32-C6 (RISC-V RV32IMAC) 下的交叉编译
+    const c6_target = b.resolveTargetQuery(.{
+        .cpu_arch = .riscv32,
+        .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+        .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .a, .c }),
+        .os_tag = .freestanding,
+        .abi = .none,
+    });
+    const c6_opts = b.addOptions();
+    c6_opts.addOption([]const u8, "board_name", "esp32c6_devkit");
+    const c6_mod = b.createModule(.{
+        .root_source_file = b.path("src/esp32c6_smoke.zig"),
+        .target = c6_target,
+        .optimize = .ReleaseSafe,
+    });
+    c6_mod.addOptions("build_options", c6_opts);
+    const c6_obj = b.addObject(.{
+        .name = "esp32c6_smoke",
+        .root_module = c6_mod,
+    });
+    const check_c6_step = b.step("check-c6", "验证 ESP32-C6 (RISC-V RV32IMAC) 多芯片 HAL 交叉编译");
+    check_c6_step.dependOn(&c6_obj.step);
 }
