@@ -3,9 +3,11 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
     const board_name = b.option([]const u8, "board", "目标开发板配置 (默认 esp32s3_n16r8，可选 esp32s3_devkitc)") orelse "esp32s3_n16r8";
+    const sched_backend = b.option([]const u8, "sched", "任务调度后端 (默认 freertos，可选 native 实验性纯 Zig 调度器)") orelse "freertos";
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "board_name", board_name);
+    build_options.addOption([]const u8, "sched_backend", sched_backend);
 
     // 固定目标：ESP32-S3 (Xtensa LX7)
     const target = b.resolveTargetQuery(.{
@@ -142,6 +144,7 @@ pub fn build(b: *std.Build) void {
     });
     const c6_opts = b.addOptions();
     c6_opts.addOption([]const u8, "board_name", "esp32c6_devkit");
+    c6_opts.addOption([]const u8, "sched_backend", "native");
     const c6_mod = b.createModule(.{
         .root_source_file = b.path("src/esp32c6_smoke.zig"),
         .target = c6_target,

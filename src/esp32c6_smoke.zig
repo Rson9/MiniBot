@@ -9,7 +9,8 @@ const timer = @import("hal/timer.zig");
 const rng = @import("hal/rng.zig");
 const sys = @import("hal/sys.zig");
 const proto = @import("net/proto.zig");
-const sched = @import("sched/scheduler.zig");
+const os = @import("os.zig");
+const sched = os.sched;
 
 comptime {
     if (board.capabilities.chip != .esp32c6) {
@@ -17,6 +18,9 @@ comptime {
     }
     if (chip.active.has_gpio_high_bank) {
         @compileError("ESP32-C6 only has a single 32-bit GPIO bank");
+    }
+    if (os.backend != .native) {
+        @compileError("esp32c6_smoke must use native pure-Zig scheduler backend");
     }
 }
 
