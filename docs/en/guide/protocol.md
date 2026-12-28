@@ -47,6 +47,22 @@ MiniBot advertises as **`MiniBot`** with GATT Service **`0xFFF0`**:
 
 ## 2. Voice Protocols
 
+### URL Parameter Prefill (`/setup`)
+
+Any OpenAI Realtime or Xiaozhi compatible backend can link directly to `/en/setup` (or `/setup`) with prefilled server parameters:
+
+```text
+https://minibot-docs.pages.dev/en/setup?server_url=wss://example.com/v1/realtime&server_proto=1&realtime_mode=0#token=sk-xxxx
+```
+
+| Parameter | Location | Description |
+| :--- | :--- | :--- |
+| `server_url` | Query | `ws://` or `wss://` voice server endpoint |
+| `server_proto` | Query | `1` (OpenAI Realtime) or `0` (Xiaozhi) |
+| `realtime_mode` | Query | `0` (Pipeline) or `1` (Full-Duplex), when `server_proto=1` |
+| `cert_sha256` | Query | Optional 64-hex leaf certificate SHA-256 fingerprint |
+| `token` / `server_token` | **Hash (`#`)** | API key (stays client-side and is cleared from the URL immediately on load) |
+
 Both protocols run over the pure-Zig WebSocket + TLS 1.3 stack:
 
 - **OpenAI Realtime (`server_proto = 1`)**:
