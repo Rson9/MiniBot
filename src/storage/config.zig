@@ -217,6 +217,7 @@ pub fn saveWebPin(pin: []const u8) !void {
 }
 
 fn loadSecretStr(key: []const u8, out: []u8, out_len: *usize) void {
+    secret.setChipIdProvider(hal_sys.readChipId);
     var raw: [200]u8 = undefined;
     const n = kv.get(key, &raw) orelse {
         out_len.* = 0;
@@ -230,6 +231,7 @@ fn loadSecretStr(key: []const u8, out: []u8, out_len: *usize) void {
 }
 
 fn saveSecretStr(key: []const u8, val: []const u8) !void {
+    secret.setChipIdProvider(hal_sys.readChipId);
     if (val.len == 0) {
         kv.delete(key) catch {};
         return;

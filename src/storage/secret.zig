@@ -4,25 +4,23 @@
 //! 注：量产防物理逆向还需在发布构建开启 ESP32-S3 硬件 Flash Encryption + Secure Boot v2。
 
 const std = @import("std");
-const builtin = @import("builtin");
 const crypto = std.crypto;
 const Sha256 = crypto.hash.sha2.Sha256;
 const ChaCha20Poly1305 = crypto.aead.chacha_poly.ChaCha20Poly1305;
 
-const is_esp = builtin.os.tag == .freestanding;
 const magic = [4]u8{ 'M', 'B', 'E', 1 };
 pub const overhead: usize = 4 + 12 + 16; // magic + nonce + poly1305 tag
 
-// ESP32-S3 EFUSE_RD_MAC_SPI_SYS_0/1_REG (出厂唯一烧录 MAC + Wafer/Pkg ID)
-const efuse_mac0: *volatile u32 = @ptrFromInt(0x6000_7044);
-const efuse_mac1: *volatile u32 = @ptrFromInt(0x6000_7048);
+pub const ChipIdFn = *const fn () [8]u8;
+var chip_id_provider: ?ChipIdFn = null;
+
+pub fn setChipIdProvider(provider: ChipIdFn) void {
+    chip_id_provider = provider;
+}
 
 fn readChipId() [8]u8 {
-    if (!is_esp) return .{ 0x4D, 0x42, 0x54, 0x45, 0x53, 0x54, 0x01, 0x02 };
-    var id: [8]u8 = undefined;
-    std.mem.writeInt(u32, id[0..4], efuse_mac0.*, .little);
-    std.mem.writeInt(u32, id[4..8], efuse_mac1.*, .little);
-    return id;
+    if (chip_id_provider) |f| return f();
+    return .{ 0x4D, 0x42, 0x54, 0x45, 0x53, 0x54, 0x01, 0x02 };
 }
 
 fn deriveKey(key_name: []const u8) [32]u8 {

@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const gpio = @import("gpio.zig");
+const chip = @import("chip.zig").active;
 const rt = if (builtin.os.tag == .freestanding) struct {
     extern fn vTaskDelay(ticks: u32) void;
 } else struct {
@@ -18,35 +19,25 @@ inline fn sleepMs(ms: u32) void {
     rt.vTaskDelay(ticks);
 }
 
-// ======================== 寄存器基址 ========================
+// ======================== 寄存器基址（经由 hal/chip.zig 分发） ========================
 
-const system_base: usize = 0x600C_0000;
-const reg_perip_clk_en0: *volatile u32 = @ptrFromInt(system_base + 0x18);
-const reg_perip_clk_en1: *volatile u32 = @ptrFromInt(system_base + 0x1C);
-const reg_perip_rst_en0: *volatile u32 = @ptrFromInt(system_base + 0x20);
-const reg_perip_rst_en1: *volatile u32 = @ptrFromInt(system_base + 0x24);
+const i2s0_base: usize = chip.i2s0_base;
+const i2s1_base: usize = chip.i2s1_base;
+const gdma_base: usize = chip.gdma_base;
 
-const bit_i2s0_clk: u32 = 1 << 4;
-const bit_i2s1_clk: u32 = 1 << 21;
-const bit_dma_clk: u32 = 1 << 6;
+// GPIO Matrix 信号索引
+const sig_i2s0i_sd_in: u32 = chip.sig_i2s0i_sd_in;
+const sig_i2s0i_bck_out: u32 = chip.sig_i2s0i_bck_out;
+const sig_i2s0i_ws_out: u32 = chip.sig_i2s0i_ws_out;
+const sig_i2s1o_bck_out: u32 = chip.sig_i2s1o_bck_out;
+const sig_i2s1o_ws_out: u32 = chip.sig_i2s1o_ws_out;
+const sig_i2s1o_sd_out: u32 = chip.sig_i2s1o_sd_out;
 
-const i2s0_base: usize = 0x6000_F000;
-const i2s1_base: usize = 0x6002_D000;
-const gdma_base: usize = 0x6003_F000;
-
-// GPIO Matrix 信号索引 (soc/gpio_sig_map.h)
-const sig_i2s0i_sd_in: u32 = 25;
-const sig_i2s0i_bck_out: u32 = 26;
-const sig_i2s0i_ws_out: u32 = 27;
-const sig_i2s1o_bck_out: u32 = 28;
-const sig_i2s1o_ws_out: u32 = 29;
-const sig_i2s1o_sd_out: u32 = 30;
-
-// 与 ESP-IDF 实机快照一致：GDMA CH0 IN -> I2S0 (peri=3), GDMA CH0 OUT -> I2S1 (peri=4)
+// GDMA CH0 IN -> I2S0, GDMA CH0 OUT -> I2S1
 const gdma_rx_ch_off: usize = 0;
 const gdma_tx_ch_off: usize = 0;
-const gdma_peri_i2s0: u32 = 3;
-const gdma_peri_i2s1: u32 = 4;
+const gdma_peri_i2s0: u32 = chip.gdma_peri_i2s0;
+const gdma_peri_i2s1: u32 = chip.gdma_peri_i2s1;
 
 // ======================== GDMA 硬件描述符 ========================
 
@@ -102,9 +93,7 @@ var gdma_inited: bool = false;
 fn ensureGdmaClock() void {
     if (gdma_inited) return;
     gdma_inited = true;
-    reg_perip_clk_en1.* |= bit_dma_clk;
-    reg_perip_rst_en1.* |= bit_dma_clk;
-    reg_perip_rst_en1.* &= ~bit_dma_clk;
+    chip.enableGdmaClock();
     reg(gdma_base, 0x3C8).* = 0; // GDMA_MISC_CONF = 0 (与 ESP-IDF 实机快照一致)
 }
 
@@ -127,9 +116,7 @@ pub const RxChannel = struct {
     needs_resync: bool = true,
 
     pub fn init(pin_bclk: u6, pin_ws: u6, pin_din: u6) RxChannel {
-        reg_perip_clk_en0.* |= bit_i2s0_clk;
-        reg_perip_rst_en0.* |= bit_i2s0_clk;
-        reg_perip_rst_en0.* &= ~bit_i2s0_clk;
+        chip.enableI2s0Clock();
         ensureGdmaClock();
 
         _ = gpio.Pin.routeOutputSignal(pin_bclk, sig_i2s0i_bck_out);
@@ -248,9 +235,7 @@ pub const TxChannel = struct {
     sample_off: usize = 0,
 
     pub fn init(pin_bclk: u6, pin_ws: u6, pin_dout: u6) TxChannel {
-        reg_perip_clk_en0.* |= bit_i2s1_clk;
-        reg_perip_rst_en0.* |= bit_i2s1_clk;
-        reg_perip_rst_en0.* &= ~bit_i2s1_clk;
+        chip.enableI2s1Clock();
         ensureGdmaClock();
 
         _ = gpio.Pin.routeOutputSignal(pin_bclk, sig_i2s1o_bck_out);

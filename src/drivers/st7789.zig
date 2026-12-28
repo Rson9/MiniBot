@@ -6,6 +6,7 @@ const os = @import("../os.zig");
 const board = @import("../board.zig");
 const gpio = @import("../hal/gpio.zig");
 const spi = @import("../hal/spi.zig");
+const pwm = @import("../hal/pwm.zig");
 
 pub const width = board.display.width;
 pub const height = board.display.height;
@@ -55,50 +56,15 @@ pub const St7789 = struct {
         self.sendCmd(0x29); // DISPON
         os.sleepMs(50);
 
-        self.initBacklightPwm();
+        pwm.initBacklight(@intCast(board.display.pin_blk));
         self.setBrightness(100);
         return self;
-    }
-
-    /// 纯 Zig 裸机初始化 ESP32-S3 LEDC CH0 (5kHz 8-bit PWM) 驱动背光引脚
-    fn initBacklightPwm(self: *const St7789) void {
-        _ = self;
-        const sys_clk_en0: *volatile u32 = @ptrFromInt(0x600C_0018);
-        const sys_rst_en0: *volatile u32 = @ptrFromInt(0x600C_0020);
-        // 打开 LEDC 时钟并复位一次
-        sys_clk_en0.* |= (@as(u32, 1) << 11);
-        sys_rst_en0.* |= (@as(u32, 1) << 11);
-        sys_rst_en0.* &= ~(@as(u32, 1) << 11);
-
-        const ledc_conf: *volatile u32 = @ptrFromInt(0x6001_90D0);
-        const timer0_conf: *volatile u32 = @ptrFromInt(0x6001_90A0);
-        const ch0_hpoint: *volatile u32 = @ptrFromInt(0x6001_9004);
-        const ch0_conf0: *volatile u32 = @ptrFromInt(0x6001_9000);
-
-        // APB 80MHz 时钟源 + 使能 LEDC 寄存器时钟
-        ledc_conf.* = (@as(u32, 1) << 31) | 1;
-        // Timer0: 8-bit 分辨率 (duty_res=8), clk_div = 62.5 (Q10.8 = 16000) => 5 kHz 无频闪 PWM
-        timer0_conf.* = (1 << 25) | (@as(u32, 16000) << 4) | 8;
-        ch0_hpoint.* = 0;
-        // CH0 绑定 Timer0 + 输出使能 + 参数更新
-        ch0_conf0.* = (1 << 4) | (1 << 2);
-
-        // 通过 GPIO Matrix 把 LEDC_LS_SIG_OUT0 (信号 73) 路由到背光引脚
-        _ = gpio.Pin.routeOutputSignal(@intCast(board.display.pin_blk), 73);
     }
 
     /// 设置屏幕背光亮度 (0 ~ 100%)
     pub fn setBrightness(self: *const St7789, percent: u8) void {
         _ = self;
-        const p: u32 = @min(percent, 100);
-        const duty8: u32 = (p * 255 + 50) / 100;
-        const ch0_duty: *volatile u32 = @ptrFromInt(0x6001_9008);
-        const ch0_conf0: *volatile u32 = @ptrFromInt(0x6001_9000);
-        const ch0_conf1: *volatile u32 = @ptrFromInt(0x6001_900C);
-
-        ch0_duty.* = duty8 << 4; // 低 4 位为小数部分
-        ch0_conf1.* = (@as(u32, 1) << 31); // DUTY_START
-        ch0_conf0.* = (1 << 4) | (1 << 2); // PARA_UP + SIG_OUT_EN
+        pwm.setPercent(percent);
     }
 
     pub fn setBacklight(self: *const St7789, on: bool) void {
