@@ -21,6 +21,7 @@ const rtMode = ref(0)
 const serverUrl = ref('')
 const serverToken = ref('')
 const certPin = ref('')
+const prefilled = ref(false)
 const wifiErr = ref('')
 const connectedSsid = ref('')
 const deviceIp = ref('')
@@ -67,6 +68,39 @@ function showToast(msg) {
 
 onMounted(() => {
   supported.value = typeof navigator !== 'undefined' && 'bluetooth' in navigator
+  if (typeof window === 'undefined') return
+
+  const q = new URLSearchParams(window.location.search)
+  const h = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+  let hit = false
+
+  const url = (q.get('server_url') || '').trim()
+  if (/^wss?:\/\//i.test(url)) {
+    serverUrl.value = url
+    hit = true
+  }
+  const p = q.get('server_proto')
+  if (p === '0' || p === '1') {
+    proto.value = Number(p)
+    hit = true
+  }
+  const m = q.get('realtime_mode')
+  if (m === '0' || m === '1') {
+    rtMode.value = Number(m)
+    hit = true
+  }
+  const pin = (q.get('cert_sha256') || '').trim()
+  if (/^[0-9a-fA-F]{64}$/.test(pin)) {
+    certPin.value = pin.toLowerCase()
+    hit = true
+  }
+  const tok = (h.get('server_token') || h.get('token') || '').trim()
+  if (tok) {
+    serverToken.value = tok
+    hit = true
+    window.history.replaceState(null, '', window.location.pathname + window.location.search)
+  }
+  prefilled.value = hit
 })
 
 async function writeJson(obj) {
@@ -218,6 +252,10 @@ function copyPin() {
           <div v-if="!supported" class="notice">
             {{ en ? 'Use Chrome, Edge, or Bluefy on iOS.' : '请使用 Chrome / Edge，或 iOS Bluefy 浏览器。' }}
           </div>
+          <div v-if="prefilled" class="prefill-bar">
+            <span>{{ en ? 'Voice server prefilled' : '已预填语音服务配置' }}</span>
+            <code>{{ serverUrl || (proto === 1 ? 'OpenAI Realtime' : 'Xiaozhi') }}</code>
+          </div>
           <button class="btn-solid" :disabled="!supported" @click="connectBle">
             {{ en ? 'Connect MiniBot' : '连接 MiniBot' }}
           </button>
@@ -254,7 +292,7 @@ function copyPin() {
             <input v-model="pass" type="password" :placeholder="en ? 'Leave blank if open' : '开放网络留空'" />
           </label>
 
-          <details class="adv">
+          <details class="adv" :open="prefilled">
             <summary>{{ en ? 'Voice Server & TLS (Optional)' : '语音服务与 TLS（可选）' }}</summary>
             <div class="adv-body">
               <div class="seg">
@@ -599,6 +637,25 @@ function copyPin() {
   background: var(--vp-c-bg);
   font-size: 13.5px;
   color: var(--vp-c-text-2);
+}
+.prefill-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--vp-c-border);
+  background: var(--vp-c-bg);
+  font-size: 12.5px;
+  color: var(--vp-c-text-2);
+}
+.prefill-bar code {
+  font-family: var(--vp-font-family-mono);
+  font-size: 12px;
+  color: var(--vp-c-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .err-box {
   padding: 10px 12px;

@@ -51,6 +51,22 @@ MiniBot 广播名称为 **`MiniBot`**，暴露自定义 GATT Service **`0xFFF0`*
 
 > `web_pin` 仅在活跃配网窗口（`prov: true`）内返回，配网关闭后自动置空。
 
+### 浏览器配网页 URL 参数预填
+
+任意兼容 OpenAI Realtime 或小智协议的服务端，均可通过标准链接跳转至 `/setup` 并预填语音服务配置：
+
+```text
+https://minibot-docs.pages.dev/setup?server_url=wss://example.com/v1/realtime&server_proto=1&realtime_mode=0#token=sk-xxxx
+```
+
+| 参数 | 位置 | 说明 |
+| :--- | :--- | :--- |
+| `server_url` | Query | `ws://` 或 `wss://` 语音服务地址 |
+| `server_proto` | Query | `1`（OpenAI Realtime）或 `0`（小智协议） |
+| `realtime_mode` | Query | `0`（Pipeline）或 `1`（全双工），仅 `server_proto=1` 生效 |
+| `cert_sha256` | Query | 可选，64 位十六进制叶证书 SHA-256 指纹 |
+| `token` / `server_token` | **Hash (`#`)** | API Key（仅走 URL Hash，不发往服务器且读取后立即从地址栏清除） |
+
 ---
 
 ## 2. 双语音服务协议
